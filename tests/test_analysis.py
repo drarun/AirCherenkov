@@ -453,6 +453,7 @@ def test_disjoint_mc_closure_pulls_and_curvature_null():
 
 
 def test_compute_irf_and_spectrum_from_arrays_wstat_and_manifest(tmp_path):
+    pytest.importorskip("PySide6")
     import json
     from gui.workers import compute_irf_and_spectrum_from_arrays
 
