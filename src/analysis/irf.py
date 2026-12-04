@@ -33,14 +33,15 @@ DEFAULT_IMPACT_RADIUS_M = 350.0         # metres
 DEFAULT_E_MIN_GEV = 80.0
 DEFAULT_E_MAX_GEV = 30_000.0
 DEFAULT_GEN_INDEX = 2.0                 # E^{-alpha} generation spectrum
-N_ENERGY_BINS = 20                      # bins in log10(E / GeV)
+N_ENERGY_BINS = 20                      # default reconstructed log10(E / GeV) bins
+N_TRUE_ENERGY_BINS = 80                 # fine true-energy bins for spectrum-independent forward folding
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _thrown_spectrum_weight(e_min, e_max, alpha, n_thrown):
+def _thrown_spectrum_weight(e_min, e_max, alpha, n_thrown, n_bins: int = N_ENERGY_BINS):
     """
     Analytically compute the number of events thrown per log-energy bin.
 
@@ -57,12 +58,10 @@ def _thrown_spectrum_weight(e_min, e_max, alpha, n_thrown):
             return np.log(E)
         return E ** (1.0 - alpha) / (1.0 - alpha)
 
-    bin_edges = np.logspace(np.log10(e_min), np.log10(e_max), N_ENERGY_BINS + 1)
+    nb = int(n_bins)
+    bin_edges = np.logspace(np.log10(e_min), np.log10(e_max), nb + 1)
     normalisation = _primitive(e_max) - _primitive(e_min)
-    counts = np.array([
-        n_thrown * (_primitive(bin_edges[i + 1]) - _primitive(bin_edges[i])) / normalisation
-        for i in range(N_ENERGY_BINS)
-    ])
+    counts = n_thrown * (_primitive(bin_edges[1:]) - _primitive(bin_edges[:-1])) / normalisation
     return bin_edges, counts
 
 
@@ -83,6 +82,8 @@ def build_effective_area(
     e_min=DEFAULT_E_MIN_GEV,
     e_max=DEFAULT_E_MAX_GEV,
     gen_index=DEFAULT_GEN_INDEX,
+    *,
+    n_bins: int = N_ENERGY_BINS,
 ):
     """
     Compute the differential effective area A_eff(E_true).
@@ -90,8 +91,7 @@ def build_effective_area(
     Parameters
     ----------
     true_energies_gev : array
-        True energies (GeV) of gamma events that triggered AND passed the
-        GNN classification cut.
+        True energies (GeV) of gamma events that triggered.
     passed_cut : array of bool
         Which of the triggered gammas passed the classification cut.
     n_thrown_total : int
@@ -102,32 +102,32 @@ def build_effective_area(
         Energy boundaries of the thrown spectrum (GeV).
     gen_index : float
         Spectral index of the thrown E^{-alpha} generation spectrum.
-
-    Returns
-    -------
-    dict with keys:
-        bin_edges     – (N+1,) array, energy bin edges in GeV
-        bin_centres   – (N,) array, geometric bin centres in GeV
-        aeff          – (N,) array, effective area in m² per bin
-        aeff_err      – (N,) array, Poisson error on A_eff
-        n_selected    – (N,) int array, selected counts per bin
-        n_simulated   – (N,) float array, analytically expected thrown counts
+    n_bins : int
+        Number of logarithmic true-energy bins.
     """
-    thrown_area = np.pi * impact_radius_m ** 2  # m²
-    bin_edges, n_simulated = _thrown_spectrum_weight(e_min, e_max, gen_index, n_thrown_total)
+    thrown_area = float(np.pi * impact_radius_m ** 2)  # m²
+    bin_edges, n_simulated = _thrown_spectrum_weight(
+        e_min, e_max, gen_index, n_thrown_total, n_bins=n_bins
+    )
     bin_centres = np.sqrt(bin_edges[:-1] * bin_edges[1:])  # geometric mean
 
-    selected_energies = true_energies_gev[passed_cut]
+    true_e = np.asarray(true_energies_gev, dtype=np.float64)
+    mask = np.asarray(passed_cut, dtype=bool)
+    selected_energies = true_e[mask]
     n_selected, _ = np.histogram(selected_energies, bins=bin_edges)
 
-    # Avoid division by zero in empty bins
+    exposure = n_simulated / max(thrown_area, 1e-30)
     safe_denom = np.where(n_simulated > 0, n_simulated, 1.0)
-    efficiency = n_selected / safe_denom
+    efficiency = np.where(n_simulated > 0, n_selected / safe_denom, 0.0)
     aeff = thrown_area * efficiency
 
-    # Binomial/Poisson error: σ(A) = A_sim * sqrt(k) / N_sim  (Feldman-Cousins
-    # would be better for low counts, but this is standard practice)
-    aeff_err = thrown_area * np.sqrt(n_selected.astype(float)) / safe_denom
+    # Binomial variance k * (1 - k / N_sim) when k <= N_sim, falling back to Poisson k
+    binom_factor = np.clip(1.0 - n_selected / safe_denom, 0.0, 1.0)
+    aeff_err = np.where(
+        n_simulated > 0,
+        thrown_area * np.sqrt(n_selected.astype(np.float64) * np.where(n_selected <= n_simulated, binom_factor, 1.0)) / safe_denom,
+        0.0,
+    )
 
     return {
         'bin_edges': bin_edges,
@@ -136,6 +136,7 @@ def build_effective_area(
         'aeff_err': aeff_err,
         'n_selected': n_selected,
         'n_simulated': n_simulated,
+        'exposure': exposure,
         'thrown_area_m2': thrown_area,
     }
 
@@ -222,8 +223,10 @@ def build_effective_area_from_manifest(
     valid = exposure > 0
     aeff = np.zeros_like(exposure)
     aeff_err = np.zeros_like(exposure)
+    binom_factor = np.clip(1.0 - n_selected / np.maximum(n_simulated, 1.0), 0.0, 1.0)
     aeff[valid] = n_selected[valid] / exposure[valid]
-    aeff_err[valid] = np.sqrt(n_selected[valid].astype(np.float64)) / exposure[valid]
+    aeff_err[valid] = np.sqrt(n_selected[valid].astype(np.float64) * binom_factor[valid]) / exposure[valid]
+    max_thrown_area = float(max(np.pi * (s[3] ** 2) for s in parsed_sessions))
 
     return {
         "bin_edges": bin_edges,
@@ -233,19 +236,36 @@ def build_effective_area_from_manifest(
         "n_selected": n_selected,
         "n_simulated": n_simulated,
         "exposure": exposure,
+        "thrown_area_m2": max_thrown_area,
         "versions": sorted(versions),
     }
 
 
-def compute_energy_threshold(aeff_dict: dict, spectral_index: float = 2.49) -> dict:
-    """Compute standard IACT energy thresholds from A_eff(E):
+def compute_energy_threshold(
+    aeff_dict: dict,
+    spectral_index: float = 2.49,
+    *,
+    true_energies_gev=None,
+    reco_energies_gev=None,
+    max_abs_bias: float = 0.10,
+) -> dict:
+    """Compute standard IACT energy thresholds & safe fit threshold:
     1. Peak of differential trigger/detection rate A_eff(E) * E^(-spectral_index)
-    2. First bin centre reaching 10% of peak effective area.
+    2. First bin centre reaching 10% of peak effective area
+    3. Lowest reconstructed/true energy bin above which |median((E_reco - E_true)/E_true)| <= max_abs_bias
+       (when paired true_energies_gev and reco_energies_gev are provided), yielding
+       e_safe_gev = max(e_thresh_10pct_gev, e_thresh_bias_gev).
     """
     centres = np.asarray(aeff_dict["bin_centres"], dtype=np.float64)
     aeff = np.asarray(aeff_dict["aeff"], dtype=np.float64)
     if len(centres) == 0 or np.max(aeff) <= 0:
-        return {"e_thresh_peak_rate_gev": None, "e_thresh_10pct_gev": None, "peak_aeff_m2": 0.0}
+        return {
+            "e_thresh_peak_rate_gev": None,
+            "e_thresh_10pct_gev": None,
+            "e_thresh_bias_gev": None,
+            "e_safe_gev": None,
+            "peak_aeff_m2": 0.0,
+        }
 
     diff_rate = aeff * (centres ** (-float(spectral_index)))
     peak_rate_idx = int(np.argmax(diff_rate))
@@ -255,9 +275,36 @@ def compute_energy_threshold(aeff_dict: dict, spectral_index: float = 2.49) -> d
     above_10 = np.where(aeff >= 0.10 * peak_aeff)[0]
     e_10pct = float(centres[above_10[0]]) if len(above_10) > 0 else None
 
+    e_bias = None
+    if true_energies_gev is not None and reco_energies_gev is not None:
+        te = np.asarray(true_energies_gev, dtype=np.float64)
+        re = np.asarray(reco_energies_gev, dtype=np.float64)
+        if len(te) == len(re) and len(te) >= 20:
+            b_edges = np.logspace(
+                np.log10(float(aeff_dict["bin_edges"][0])),
+                np.log10(float(aeff_dict["bin_edges"][-1])),
+                min(max(N_ENERGY_BINS, 12), 24) + 1,
+            )
+            b_centres = np.sqrt(b_edges[:-1] * b_edges[1:])
+            # Evaluate relative bias vs E_reco bins (the space where fit_mask is applied)
+            idx = np.digitize(re, b_edges) - 1
+            for k in range(len(b_centres)):
+                in_k = idx == k
+                if int(np.sum(in_k)) < 10:
+                    continue
+                med_bias = float(np.median((re[in_k] - te[in_k]) / np.maximum(te[in_k], 1e-12)))
+                if abs(med_bias) <= float(max_abs_bias):
+                    e_bias = float(b_centres[k])
+                    break
+
+    cands = [x for x in (e_10pct, e_bias) if x is not None]
+    e_safe = float(max(cands)) if cands else None
+
     return {
         "e_thresh_peak_rate_gev": e_peak_rate,
         "e_thresh_10pct_gev": e_10pct,
+        "e_thresh_bias_gev": e_bias,
+        "e_safe_gev": e_safe,
         "peak_aeff_m2": peak_aeff,
     }
 
@@ -267,45 +314,54 @@ def build_energy_migration_matrix(
     reco_energies_gev,
     e_min=DEFAULT_E_MIN_GEV,
     e_max=DEFAULT_E_MAX_GEV,
+    *,
+    n_true_bins: int = N_ENERGY_BINS,
+    n_reco_bins: int = N_ENERGY_BINS,
+    true_bin_edges=None,
+    reco_bin_edges=None,
 ):
     """
-    Build the energy migration matrix M(E_reco | E_true).
+    Build the energy migration matrix M(E_reco | E_true) of shape ``(N_true, N_reco)``.
 
-    The matrix is row-normalised so that each row (true-energy slice) sums
-    to 1.0, giving the conditional probability P(E_reco | E_true).
-
-    Parameters
-    ----------
-    true_energies_gev, reco_energies_gev : arrays
-        Paired true and reconstructed energies of selected gamma events.
-
-    Returns
-    -------
-    dict with keys:
-        matrix        – (N, N) normalised migration matrix
-        raw_counts    – (N, N) unnormalised 2D histogram
-        bin_edges     – (N+1,) array, energy bin edges in GeV
-        bin_centres   – (N,) array, geometric bin centres in GeV
+    Using ``n_true_bins > n_reco_bins`` (e.g. ``80 x 20``) makes forward-folding
+    insensitive to the spectral-index mismatch between the MC generation spectrum
+    and steeper/curved astrophysical target spectra.
     """
-    bin_edges = np.logspace(np.log10(e_min), np.log10(e_max), N_ENERGY_BINS + 1)
-    bin_centres = np.sqrt(bin_edges[:-1] * bin_edges[1:])
-
-    raw_counts, _, _ = np.histogram2d(
-        true_energies_gev, reco_energies_gev, bins=[bin_edges, bin_edges]
+    t_edges = (
+        np.asarray(true_bin_edges, dtype=np.float64)
+        if true_bin_edges is not None
+        else np.logspace(np.log10(e_min), np.log10(e_max), int(n_true_bins) + 1)
     )
+    r_edges = (
+        np.asarray(reco_bin_edges, dtype=np.float64)
+        if reco_bin_edges is not None
+        else np.logspace(np.log10(e_min), np.log10(e_max), int(n_reco_bins) + 1)
+    )
+    t_centres = np.sqrt(t_edges[:-1] * t_edges[1:])
+    r_centres = np.sqrt(r_edges[:-1] * r_edges[1:])
+
+    te = np.asarray(true_energies_gev, dtype=np.float64)
+    re = np.asarray(reco_energies_gev, dtype=np.float64)
+
+    raw_counts, _, _ = np.histogram2d(te, re, bins=[t_edges, r_edges])
 
     # Row-normalise by ALL selected true events in each true-energy bin (including
-    # events whose E_reco scattered outside [e_min, e_max]) so threshold efficiency is not inflated.
-    true_counts, _ = np.histogram(true_energies_gev, bins=bin_edges)
+    # events whose E_reco scattered outside [r_edges[0], r_edges[-1]]) so threshold efficiency is preserved.
+    true_counts, _ = np.histogram(te, bins=t_edges)
     row_sums = true_counts[:, None].astype(np.float64)
     safe_sums = np.where(row_sums > 0, row_sums, 1.0)
-    matrix = raw_counts / safe_sums
+    matrix = np.where(row_sums > 0, raw_counts / safe_sums, 0.0)
 
     return {
         'matrix': matrix,
         'raw_counts': raw_counts,
-        'bin_edges': bin_edges,
-        'bin_centres': bin_centres,
+        'true_counts': true_counts,
+        'bin_edges': r_edges,
+        'bin_centres': r_centres,
+        'reco_bin_edges': r_edges,
+        'reco_bin_centres': r_centres,
+        'true_bin_edges': t_edges,
+        'true_bin_centres': t_centres,
     }
 
 
@@ -386,10 +442,13 @@ def plot_irfs(aeff_result, migration_result, output_path='data/irfs.png'):
 
     # --- Migration Matrix ---
     ax = axes[1]
-    be_tev = migration_result['bin_edges'] / 1000.0
-    im = ax.pcolormesh(be_tev, be_tev, migration_result['matrix'],
+    re_tev = np.asarray(migration_result.get('reco_bin_edges', migration_result['bin_edges'])) / 1000.0
+    te_tev = np.asarray(migration_result.get('true_bin_edges', aeff_result['bin_edges'])) / 1000.0
+    im = ax.pcolormesh(re_tev, te_tev, migration_result['matrix'],
                        cmap='inferno', norm=LogNorm(vmin=1e-3, vmax=1.0))
-    ax.plot([be_tev[0], be_tev[-1]], [be_tev[0], be_tev[-1]], 'w--', lw=1.5, alpha=0.7)
+    e_diag_lo = max(re_tev[0], te_tev[0])
+    e_diag_hi = min(re_tev[-1], te_tev[-1])
+    ax.plot([e_diag_lo, e_diag_hi], [e_diag_lo, e_diag_hi], 'w--', lw=1.5, alpha=0.7)
     ax.set_xscale('log')
     ax.set_yscale('log')
     ax.set_xlabel(r'Reconstructed Energy [TeV]', fontsize=13)
@@ -411,6 +470,18 @@ def save_irfs(aeff_result, migration_result, output_dir='data'):
     """Save IRFs to disk as .npz for later use by spectral_fit.py."""
     os.makedirs(output_dir, exist_ok=True)
     path = os.path.join(output_dir, 'irfs.npz')
+    thrown_area_m2 = float(aeff_result.get('thrown_area_m2', 0.0))
+    exposure = np.asarray(
+        aeff_result.get(
+            'exposure',
+            np.asarray(aeff_result['n_simulated'], dtype=np.float64) / max(thrown_area_m2, 1.0),
+        ),
+        dtype=np.float64,
+    )
+    r_edges = np.asarray(migration_result.get('reco_bin_edges', migration_result['bin_edges']))
+    r_centres = np.asarray(migration_result.get('reco_bin_centres', migration_result['bin_centres']))
+    t_edges = np.asarray(migration_result.get('true_bin_edges', aeff_result['bin_edges']))
+    t_centres = np.asarray(migration_result.get('true_bin_centres', aeff_result['bin_centres']))
     np.savez(
         path,
         # Effective area
@@ -420,12 +491,15 @@ def save_irfs(aeff_result, migration_result, output_dir='data'):
         aeff_err=aeff_result['aeff_err'],
         n_selected=aeff_result['n_selected'],
         n_simulated=aeff_result['n_simulated'],
-        thrown_area_m2=aeff_result['thrown_area_m2'],
+        aeff_exposure=exposure,
+        thrown_area_m2=thrown_area_m2,
         # Migration matrix
         migration_matrix=migration_result['matrix'],
         migration_raw_counts=migration_result['raw_counts'],
-        migration_bin_edges=migration_result['bin_edges'],
-        migration_bin_centres=migration_result['bin_centres'],
+        migration_bin_edges=r_edges,
+        migration_bin_centres=r_centres,
+        migration_true_bin_edges=t_edges,
+        migration_true_bin_centres=t_centres,
     )
     print(f"Saved IRFs to {path}")
     return path
@@ -434,6 +508,7 @@ def save_irfs(aeff_result, migration_result, output_dir='data'):
 def load_irfs(path='data/irfs.npz'):
     """Load previously saved IRFs."""
     data = np.load(path)
+    thrown_area_m2 = float(data['thrown_area_m2']) if 'thrown_area_m2' in data else 0.0
     aeff_result = {
         'bin_edges': data['aeff_bin_edges'],
         'bin_centres': data['aeff_bin_centres'],
@@ -441,13 +516,23 @@ def load_irfs(path='data/irfs.npz'):
         'aeff_err': data['aeff_err'],
         'n_selected': data['n_selected'],
         'n_simulated': data['n_simulated'],
-        'thrown_area_m2': float(data['thrown_area_m2']),
+        'thrown_area_m2': thrown_area_m2,
     }
+    if 'aeff_exposure' in data:
+        aeff_result['exposure'] = data['aeff_exposure']
+    r_edges = data['migration_bin_edges']
+    r_centres = data['migration_bin_centres']
+    t_edges = data['migration_true_bin_edges'] if 'migration_true_bin_edges' in data else data['aeff_bin_edges']
+    t_centres = data['migration_true_bin_centres'] if 'migration_true_bin_centres' in data else data['aeff_bin_centres']
     migration_result = {
         'matrix': data['migration_matrix'],
         'raw_counts': data['migration_raw_counts'],
-        'bin_edges': data['migration_bin_edges'],
-        'bin_centres': data['migration_bin_centres'],
+        'bin_edges': r_edges,
+        'bin_centres': r_centres,
+        'reco_bin_edges': r_edges,
+        'reco_bin_centres': r_centres,
+        'true_bin_edges': t_edges,
+        'true_bin_centres': t_centres,
     }
     return aeff_result, migration_result
 
@@ -488,15 +573,17 @@ def main():
     print(f"  Gamma events in test set:     {gamma_mask.sum()}")
     print(f"  Passed classification cut:    {passed_cut.sum()}")
 
-    # 3. Build IRFs
+    # 3. Build rectangular (80 x 20) IRFs for spectrum-independent forward folding
     aeff = build_effective_area(
         gamma_true_e, passed_cut, args.n_thrown_gammas,
         impact_radius_m=args.impact_radius,
         e_min=args.e_min, e_max=args.e_max, gen_index=args.gen_index,
+        n_bins=N_TRUE_ENERGY_BINS,
     )
     migration = build_energy_migration_matrix(
         gamma_true_e[passed_cut], gamma_reco_e[passed_cut],
         e_min=args.e_min, e_max=args.e_max,
+        n_true_bins=N_TRUE_ENERGY_BINS, n_reco_bins=N_ENERGY_BINS,
     )
 
     # 4. Save & plot

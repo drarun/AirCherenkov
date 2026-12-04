@@ -226,3 +226,287 @@ def test_multi_session_effective_area_and_threshold():
     reco_e = np.array([150.0, 150.0, 50.0, 150.0])  # 1 event scatters below e_min=100
     mig = build_energy_migration_matrix(true_e, reco_e, e_min=100.0, e_max=10000.0)
     assert np.isclose(np.sum(mig["matrix"]), 0.75)
+
+
+def test_flux_bin_integration_accuracy():
+    from scipy.integrate import quad
+    from analysis.spectral_fit import integrate_flux_bins, log_parabola_flux, power_law_flux
+
+    edges = np.logspace(-1, 1.5, 9)
+    pl_int = integrate_flux_bins(edges, 3.23e-7, 2.49, beta=0.0)
+    lp_int = integrate_flux_bins(edges, 3.23e-7, 2.49, beta=0.18, e_ref_tev=1.0)
+
+    for i in range(len(edges) - 1):
+        exact_pl, _ = quad(lambda e: float(power_law_flux(e, 3.23e-7, 2.49)), edges[i], edges[i + 1])
+        exact_lp, _ = quad(lambda e: float(log_parabola_flux(e, 3.23e-7, 2.49, 0.18)), edges[i], edges[i + 1])
+        assert np.isclose(pl_int[i], exact_pl, rtol=1e-8)
+        assert np.isclose(lp_int[i], exact_lp, rtol=1e-7)
+
+
+def test_wstat_matches_li_ma_significance():
+    from analysis.spectral_fit import wstat_per_bin
+
+    n_on = np.array([120.0])
+    n_off = np.array([400.0])
+    alpha = 0.2
+    # Null hypothesis mu_s = 0 vs unconstrained MLE mu_s = n_on - alpha * n_off
+    nll_0 = float(wstat_per_bin(np.array([0.0]), n_on, n_off, alpha)[0])
+    nll_hat = float(wstat_per_bin(n_on - alpha * n_off, n_on, n_off, alpha)[0])
+    ts_wstat = 2.0 * (nll_0 - nll_hat)
+
+    # Li & Ma (1983) Eq. (17)
+    s2_lima = 2.0 * (
+        n_on[0] * np.log(((1.0 + alpha) / alpha) * (n_on[0] / (n_on[0] + n_off[0])))
+        + n_off[0] * np.log((1.0 + alpha) * (n_off[0] / (n_on[0] + n_off[0])))
+    )
+    assert np.isclose(ts_wstat, s2_lima, rtol=1e-7)
+
+
+def test_decorrelation_energy_zeroes_flux_index_covariance():
+    from analysis.irf import N_ENERGY_BINS, N_TRUE_ENERGY_BINS, build_effective_area, build_energy_migration_matrix
+    from analysis.spectral_fit import _session_exposure_weights, fit_spectrum, power_law_flux
+
+    rng = np.random.default_rng(11)
+    n_thr = 120_000
+    u = rng.random(n_thr)
+    e_true = 100.0 / (1.0 - u * (1.0 - 100.0 / 30000.0))
+    passed = rng.random(n_thr) < (0.6 / (1.0 + (120.0 / e_true) ** 3))
+    e_reco = e_true * np.exp(rng.normal(0.0, 0.15, size=n_thr))
+
+    aeff = build_effective_area(
+        e_true, passed, n_thr, impact_radius_m=350.0, e_min=100.0, e_max=30000.0, gen_index=2.0, n_bins=N_TRUE_ENERGY_BINS
+    )
+    mig = build_energy_migration_matrix(
+        e_true[passed], e_reco[passed], e_min=100.0, e_max=30000.0, n_true_bins=N_TRUE_ENERGY_BINS, n_reco_bins=N_ENERGY_BINS
+    )
+    dens = _session_exposure_weights(e_true[passed], None, n_thr, 100.0, 30000.0, 2.0, 350.0, 1.0)
+    mu, _ = np.histogram(
+        e_reco[passed],
+        bins=mig["reco_bin_edges"],
+        weights=36000.0 * (power_law_flux(e_true[passed] / 1000.0, 3.23e-7, 2.49) / 1000.0) / dens,
+    )
+    fit = fit_spectrum(
+        mu, aeff, mig, 36000.0, f0_init=3.23e-7, alpha_init=2.49, e_min_fit_gev=160.0, include_irf_variance=False
+    )
+    cov = fit["covariance"]
+    e_dec = fit["e_dec_tev"]
+    # Counts peak well below 1 TeV, so E_dec must lie below 1 TeV and zero Cov(ln f(E_dec), alpha)
+    assert 0.15 < e_dec < 0.80
+    cov_at_edec = np.log(10.0) * cov[0, 1] - np.log(e_dec / fit["e_ref_tev"]) * cov[1, 1]
+    assert abs(cov_at_edec) < 1e-10
+    # Rectangular (80x20) same-sample Asimov bias must be < 0.10 sigma
+    assert abs(fit["f0"] - 3.23e-7) / fit["f0_err"] < 0.10
+    assert abs(fit["alpha"] - 2.49) / fit["alpha_err"] < 0.10
+
+
+def test_effective_area_matches_analytical_trigger_acceptance(tmp_path):
+    from analysis.irf import (
+        N_ENERGY_BINS,
+        N_TRUE_ENERGY_BINS,
+        build_effective_area,
+        build_effective_area_from_manifest,
+        build_energy_migration_matrix,
+        load_irfs,
+        save_irfs,
+    )
+
+    rng = np.random.default_rng(19)
+    n_thr = 150_000
+    r_m = 400.0
+    u = rng.random(n_thr)
+    e_true = 100.0 / (1.0 - u * (1.0 - 100.0 / 30000.0))
+    trig_fn = lambda e: 0.6 / (1.0 + (120.0 / e) ** 3)
+    passed = rng.random(n_thr) < trig_fn(e_true)
+    e_reco = e_true * np.exp(rng.normal(0.0, 0.12, size=n_thr))
+
+    aeff = build_effective_area(
+        e_true, passed, n_thr, impact_radius_m=r_m, e_min=100.0, e_max=30000.0, gen_index=2.0, n_bins=N_ENERGY_BINS
+    )
+    expected_aeff = (np.pi * r_m ** 2) * trig_fn(aeff["bin_centres"])
+    populated = aeff["n_selected"] >= 25
+    z = np.abs(aeff["aeff"][populated] - expected_aeff[populated]) / np.maximum(aeff["aeff_err"][populated], 1.0)
+    assert np.median(z) < 1.5
+    assert np.all(z < 3.5)
+
+    # Manifest-built rectangular IRF roundtrip through save_irfs / load_irfs
+    manifest = {
+        "sessions": [
+            {
+                "sim_version": "v2.0",
+                "gammas_thrown_session": n_thr,
+                "params": {"e_min": 100.0, "e_max": 30000.0, "spectral_index": 2.0, "impact_radius": r_m},
+            }
+        ]
+    }
+    aeff_m = build_effective_area_from_manifest(manifest, e_true, passed, n_bins=N_TRUE_ENERGY_BINS)
+    mig_m = build_energy_migration_matrix(
+        e_true[passed], e_reco[passed], e_min=100.0, e_max=30000.0, n_true_bins=N_TRUE_ENERGY_BINS, n_reco_bins=N_ENERGY_BINS
+    )
+    saved = save_irfs(aeff_m, mig_m, output_dir=str(tmp_path))
+    l_aeff, l_mig = load_irfs(saved)
+    assert l_mig["matrix"].shape == (N_TRUE_ENERGY_BINS, N_ENERGY_BINS)
+    np.testing.assert_allclose(l_aeff["exposure"], aeff_m["exposure"])
+
+
+def test_sed_upper_limits_and_bias_safe_threshold():
+    from analysis.irf import build_effective_area, compute_energy_threshold
+    from analysis.spectral_fit import compute_forward_folded_sed
+
+    rng = np.random.default_rng(23)
+    n_thr = 50_000
+    u = rng.random(n_thr)
+    e_true = 50.0 / (1.0 - u * (1.0 - 50.0 / 10000.0))
+    passed = rng.random(n_thr) < (0.7 / (1.0 + (90.0 / e_true) ** 4))
+    # Inject +35% upward energy bias below 200 GeV, unbiased above 200 GeV
+    bias_factor = np.where(e_true < 200.0, 1.35, 1.0)
+    e_reco = e_true * bias_factor * np.exp(rng.normal(0.0, 0.10, size=n_thr))
+
+    aeff = build_effective_area(e_true, passed, n_thr, impact_radius_m=300.0, e_min=50.0, e_max=10000.0, gen_index=2.0)
+    th = compute_energy_threshold(
+        aeff, spectral_index=2.49, true_energies_gev=e_true[passed], reco_energies_gev=e_reco[passed], max_abs_bias=0.10
+    )
+    assert th["e_thresh_bias_gev"] is not None
+    assert th["e_safe_gev"] >= th["e_thresh_10pct_gev"]
+    assert th["e_safe_gev"] > 150.0
+
+    # Zero / negative excess high-energy bins produce 95% CL upper limits instead of being silently dropped
+    n_on = np.array([150.0, 60.0, 4.0, 1.0])
+    n_off = np.array([100.0, 80.0, 25.0, 15.0])  # alpha=0.2 => excess = [130, 44, -1, -2]
+    fake_aeff = {
+        "bin_edges": np.array([200.0, 500.0, 1200.0, 3000.0, 8000.0]),
+        "bin_centres": np.array([316.0, 775.0, 1897.0, 4899.0]),
+        "aeff": np.full(4, 1e5),
+    }
+    fake_fit = {
+        "f0": 3.23e-7,
+        "alpha": 2.49,
+        "model": "power_law",
+        "e_ref_tev": 1.0,
+        "n_pred": np.array([150.0, 60.0, 5.5, 3.2]),
+        "n_pred_signal": np.array([130.0, 44.0, 0.5, 0.2]),
+        "fit_mask": np.ones(4, dtype=bool),
+        "n_off": n_off,
+        "alpha_exp": 0.2,
+    }
+    sed = compute_forward_folded_sed(n_on, fake_aeff, fake_fit, n_off=n_off, alpha_exp=0.2)
+    assert np.array_equal(sed["valid"], np.array([True, True, False, False]))
+    assert np.array_equal(sed["is_ul"], np.array([False, False, True, True]))
+    assert np.all(sed["flux_ul95"][2:] > 0.0)
+
+
+def test_disjoint_mc_closure_pulls_and_curvature_null():
+    from analysis.spectral_fit import run_mc_closure_test
+
+    rng = np.random.default_rng(7)
+    # Hard regime: 80k TRUE thrown gammas (40k IRF / 40k Obs), R=750 m, T=36,000 s (10 hr)
+    # PLUS 40k diffuse protons assigned ONLY to obs_mask to test class-stratified fraction accounting & E^-2.7 CR background
+    n_g = 80_000
+    n_h = 40_000
+    r_m = 750.0
+    ug = rng.random(n_g)
+    eg_true = 100.0 / (1.0 - ug * (1.0 - 100.0 / 30000.0))
+    trig_g = 1.0 / (1.0 + (120.0 / eg_true) ** 3)
+    passed_g = rng.random(n_g) < (0.6 * trig_g)
+    eg_reco = eg_true * np.exp(rng.normal(0.0, 0.15, size=n_g))
+
+    uh = rng.random(n_h)
+    eh_true = 100.0 / (1.0 - uh * (1.0 - 100.0 / 30000.0))
+    passed_h = rng.random(n_h) < 0.015  # 1.5% surviving diffuse CR protons across 2.5 deg cone
+    eh_reco = eh_true * 0.55 * np.exp(rng.normal(0.0, 0.25, size=n_h))
+
+    e_true = np.concatenate([eg_true, eh_true])
+    e_reco = np.concatenate([eg_reco, eh_reco])
+    passed = np.concatenate([passed_g, passed_h])
+    true_cls = np.concatenate([np.ones(n_g), np.zeros(n_h)])
+
+    # Intentionally put 0 hadrons in irf_mask and 100% of hadrons in obs_mask
+    irf_mask = np.zeros(n_g + n_h, dtype=bool)
+    irf_mask[: n_g // 2] = True
+    obs_mask = ~irf_mask
+
+    # 1. Primary Power-Law -> Power-Law 10-hour closure with physical E^-2.7 CR background & Barlow-Beeston MC variance
+    res_pl = run_mc_closure_test(
+        e_true, e_reco, true_cls, passed, irf_mask, obs_mask,
+        obs_time_s=36000.0, target_f0=3.23e-7, target_alpha=2.49, target_beta=0.0,
+        fit_model="power_law", n_thrown_gammas=n_g, n_thrown_hadrons=n_h, impact_radius_m=r_m,
+        e_min_gev=100.0, e_max_gev=30000.0, gen_index=2.0, e_safe_gev=160.0,
+        n_trials=25, seed=101,
+    )
+    assert np.sum(res_pl["mu_bg_on"]) > 0.0
+    assert abs(res_pl["pull_f0_mean"]) < 0.50
+    assert abs(res_pl["pull_alpha_mean"]) < 0.50
+    assert 0.65 < res_pl["pull_f0_std"] < 1.35
+    assert 0.65 < res_pl["pull_alpha_std"] < 1.35
+    # Null-curvature check at true E_dec: Power-law injection should not produce spurious curvature
+    assert res_pl["delta_ts_median"] < 2.2
+
+    # 2. Curved Log-Parabola injection -> Log-Parabola fit recovers beta > 0
+    res_lp = run_mc_closure_test(
+        e_true, e_reco, true_cls, passed, irf_mask, obs_mask,
+        obs_time_s=36000.0, target_f0=3.23e-7, target_alpha=2.49, target_beta=0.18,
+        fit_model="log_parabola", n_thrown_gammas=n_g, n_thrown_hadrons=n_h, impact_radius_m=r_m,
+        e_min_gev=100.0, e_max_gev=30000.0, gen_index=2.0, e_safe_gev=160.0,
+        n_trials=20, seed=202,
+    )
+    assert abs(float(np.mean(res_lp["beta"])) - 0.18) < 0.06
+    assert abs(res_lp["pull_beta_mean"]) < 0.85
+
+
+def test_compute_irf_and_spectrum_from_arrays_wstat_and_manifest(tmp_path):
+    import json
+    from gui.workers import compute_irf_and_spectrum_from_arrays
+
+    rng = np.random.default_rng(55)
+    n_g, n_h = 2000, 1000
+    eg = 100.0 / (1.0 - rng.random(n_g) * (1.0 - 100.0 / 10000.0))
+    eh = 100.0 / (1.0 - rng.random(n_h) * (1.0 - 100.0 / 10000.0))
+    results = {
+        "true_energy_gev": np.concatenate([eg, eh]),
+        "reco_energy_gev": np.concatenate([eg * np.exp(rng.normal(0.0, 0.14, n_g)), eh * 0.6 * np.exp(rng.normal(0.0, 0.25, n_h))]),
+        "true_class": np.concatenate([np.ones(n_g), np.zeros(n_h)]),
+        "pred_class_score": np.concatenate([rng.uniform(0.55, 0.99, n_g), rng.uniform(0.0, 0.58, n_h)]),
+        "val_fraction": 0.2,
+    }
+    manifest_file = tmp_path / "sim_manifest.json"
+    manifest_file.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "sim_version": "v2.0",
+                        "gammas_thrown_session": 25_000,
+                        "hadrons_thrown_session": 25_000,
+                        "params": {"e_min": 100.0, "e_max": 10000.0, "spectral_index": 2.0, "impact_radius": 500.0, "diffuse_fov": 2.5},
+                    },
+                    {
+                        "sim_version": "v2.0",
+                        "gammas_thrown_session": 100_000,
+                        "hadrons_thrown_session": 100_000,
+                        "params": {"e_min": 10.0, "e_max": 80.0, "spectral_index": 2.0, "impact_radius": 300.0, "diffuse_fov": 2.5},
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = compute_irf_and_spectrum_from_arrays(
+        results=results,
+        n_thrown_gammas=5000,
+        impact_radius_m=500.0,
+        e_min_gev=100.0,
+        e_max_gev=10000.0,
+        gen_index=2.0,
+        gamma_cut=0.5,
+        obs_time_s=18000.0,
+        target_f0=3.23e-7,
+        target_alpha=2.49,
+        manifest_path=str(manifest_file),
+    )
+    assert out["migration"]["matrix"].shape == (80, 20)
+    assert len(out["bin_centres_tev"]) == 20
+    assert len(out["true_binned_flux"]) == 20
+    # Unrepresented [10, 80] GeV session should be filtered out automatically
+    assert np.isclose(out["aeff"]["bin_edges"][0], 100.0)
+    assert out["n_off"] is not None
+    assert out["fit"]["success"]
+    assert "unfolded_ul95" in out and "is_ul_unfold" in out

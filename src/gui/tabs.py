@@ -911,6 +911,14 @@ class TrainingTab(QWidget):
                         int(round(n_thrown * float(cached.get("val_fraction", 0.2)))),
                         int(np.sum(cached["true_class"] == 1.0)),
                     )
+                manifest_path = None
+                for mc in (
+                    "data/corsika_crab_30deg/raw/sim_manifest.json",
+                    "data/corsika_crab_30deg/sim_manifest.json",
+                ):
+                    if os.path.isfile(mc):
+                        manifest_path = mc
+                        break
                 analysis_out = compute_irf_and_spectrum_from_arrays(
                     results=cached,
                     n_thrown_gammas=n_thrown,
@@ -927,6 +935,7 @@ class TrainingTab(QWidget):
                     bg_method=str(p.get("bg_method", "ring")),
                     fov_half_width_deg=float(p.get("fov_half_width_deg", 1.8)),
                     bin_size_deg=float(p.get("bin_size_deg", 0.05)),
+                    manifest_path=manifest_path,
                 )
                 analysis_out["cached_inference"] = cached
                 analysis_out["n_thrown_gammas"] = max(n_thrown, int(np.sum(cached["true_class"] == 1.0)))
@@ -1546,6 +1555,7 @@ class IRFSpectralTab(QWidget):
                 target_f0=self.spin_f0.value(),
                 target_alpha=self.spin_alpha.value(),
                 spectrum_mode=self._spectrum_mode(),
+                manifest_path=self.last_output.get("manifest_path"),
             )
             updated["cached_inference"] = self.last_output["cached_inference"]
             updated["n_thrown_gammas"] = self.last_output["n_thrown_gammas"]
@@ -1639,18 +1649,20 @@ class IRFSpectralTab(QWidget):
         bc_tev = out["bin_centres_tev"]
         be_tev = out["bin_edges_tev"]
 
-        # 1. Effective Area
+        # 1. Effective Area (supports fine N_true binning)
         _style_dark_ax(ax1, "Effective Area A_eff(E_true)", "True Energy (TeV)", "Effective Area (m^2)")
+        aeff_bc_tev = np.asarray(aeff["bin_centres"], dtype=np.float64) / 1000.0
         pos_a = aeff["aeff"] > 0
         if np.any(pos_a):
             ax1.errorbar(
-                bc_tev[pos_a],
+                aeff_bc_tev[pos_a],
                 aeff["aeff"][pos_a],
                 yerr=aeff["aeff_err"][pos_a],
                 fmt="o-",
                 color="#38bdf8",
-                capsize=3,
-                lw=2,
+                capsize=2,
+                markersize=3.5,
+                lw=1.8,
                 label=f"{self.array_model.preset_name} A_eff",
             )
         ax1.axhline(1e5, color="#94a3b8", ls="--", alpha=0.6, label="VERITAS ~1e5 m^2 ref")
@@ -1658,31 +1670,44 @@ class IRFSpectralTab(QWidget):
         ax1.set_yscale("log")
         ax1.legend(fontsize=8, facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0")
 
-        # 2. Migration Matrix
+        # 2. Migration Matrix (supports rectangular N_true x N_reco)
         _style_dark_ax(ax2, "Energy Migration P(E_reco | E_true)", "Reco Energy (TeV)", "True Energy (TeV)")
-        im = ax2.pcolormesh(be_tev, be_tev, mig["matrix"], cmap="inferno", norm=LogNorm(vmin=1e-3, vmax=1.0))
-        ax2.plot([be_tev[0], be_tev[-1]], [be_tev[0], be_tev[-1]], "w--", lw=1.3, alpha=0.75)
+        reco_edges_tev = np.asarray(mig.get("reco_bin_edges", mig["bin_edges"]), dtype=np.float64) / 1000.0
+        true_edges_tev = np.asarray(mig.get("true_bin_edges", aeff["bin_edges"]), dtype=np.float64) / 1000.0
+        im = ax2.pcolormesh(reco_edges_tev, true_edges_tev, mig["matrix"], cmap="inferno", norm=LogNorm(vmin=1e-3, vmax=1.0))
+        d_lo = max(reco_edges_tev[0], true_edges_tev[0])
+        d_hi = min(reco_edges_tev[-1], true_edges_tev[-1])
+        ax2.plot([d_lo, d_hi], [d_lo, d_hi], "w--", lw=1.3, alpha=0.75)
         ax2.set_xscale("log")
         ax2.set_yscale("log")
         cb = self.fig.colorbar(im, ax=ax2)
         cb.ax.tick_params(colors="#94a3b8", labelsize=7.5)
 
-        # 3. Forward-Folded Counts
+        # 3. Forward-Folded Counts (ON & scaled OFF W-stat)
         _style_dark_ax(ax3, "Forward-Folded Count Spectrum", "Reconstructed Energy (TeV)", "Counts")
         n_obs = out["n_obs"]
         n_pred = fit["n_pred"]
         obs_mask = n_obs > 0
         if np.any(obs_mask):
+            yerr_obs = (
+                np.sqrt(n_obs[obs_mask])
+                if fit.get("n_off") is not None
+                else np.sqrt(np.maximum(out["raw_reco_counts"][obs_mask], 1.0))
+                * (n_obs[obs_mask] / np.maximum(out["raw_reco_counts"][obs_mask], 1.0))
+            )
             ax3.errorbar(
                 bc_tev[obs_mask],
                 n_obs[obs_mask],
-                yerr=np.sqrt(np.maximum(out["raw_reco_counts"][obs_mask], 1.0))
-                * (n_obs[obs_mask] / np.maximum(out["raw_reco_counts"][obs_mask], 1.0)),
+                yerr=yerr_obs,
                 fmt="o",
                 color="#f8fafc",
                 capsize=3,
-                label="Observed (Reco)",
+                label="Observed ON" if fit.get("n_off") is not None else "Observed (Reco)",
             )
+        if fit.get("n_off") is not None:
+            bg_step = float(fit.get("alpha_exp", 0.2)) * np.asarray(fit["n_off"], dtype=np.float64)
+            if np.any(bg_step > 0):
+                ax3.step(be_tev, np.append(bg_step, bg_step[-1]), where="post", color="#94a3b8", ls=":", lw=1.5, label="Scaled OFF (alpha*N_off)")
         ax3.step(be_tev, np.append(n_pred, n_pred[-1]), where="post", color="#f43f5e", lw=2, label="Forward-Fold Fit")
         ax3.set_xscale("log")
         ax3.set_yscale("log")
@@ -1720,8 +1745,24 @@ class IRFSpectralTab(QWidget):
                 color="#38bdf8",
                 capsize=3,
                 markersize=5,
-                label="Unfolded Reco Flux",
+                label="SED Flux (TS >= 4)",
             )
+        is_ul = out.get("is_ul_unfold")
+        ul95 = out.get("unfolded_ul95")
+        if is_ul is not None and ul95 is not None:
+            ul_m = np.asarray(is_ul, dtype=bool) & (np.asarray(ul95, dtype=np.float64) > 0)
+            if np.any(ul_m):
+                ax4.errorbar(
+                    bc_tev[ul_m],
+                    ul95[ul_m],
+                    yerr=0.35 * ul95[ul_m],
+                    uplims=True,
+                    fmt="v",
+                    color="#94a3b8",
+                    capsize=2.5,
+                    markersize=4.5,
+                    label="95% CL Upper Limit",
+                )
         ax4.plot(
             e_curve,
             power_law_flux(e_curve, fit["f0"], fit["alpha"]),

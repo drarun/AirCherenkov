@@ -2716,6 +2716,8 @@ class EvaluateModelWorker(QThread):
             )
 
             cached = res["bundle"]["cached_results"]
+            manifest_path = _find_sim_manifest_path(data_path)
+
             n_thrown = int(p.get("n_thrown_gammas", 0))
             if n_thrown <= 0:
                 ds_key = _normalize_dataset_key(data_path)
@@ -2761,6 +2763,7 @@ class EvaluateModelWorker(QThread):
                     bg_method=bg_method,
                     fov_half_width_deg=fov_hw,
                     bin_size_deg=bin_sz,
+                    manifest_path=manifest_path,
                 )
             except ValueError:
                 skymap = compute_skymap_from_inference_arrays(
@@ -2770,6 +2773,7 @@ class EvaluateModelWorker(QThread):
                     bg_method=bg_method,
                     fov_half_width_deg=fov_hw,
                     bin_size_deg=bin_sz,
+                    manifest_path=manifest_path,
                 )
                 analysis_out = {
                     "skymap": skymap,
@@ -2788,6 +2792,20 @@ class EvaluateModelWorker(QThread):
             self.failed.emit(f"Evaluation failed: {exc}")
 
 
+def _find_sim_manifest_path(data_path: str) -> Optional[str]:
+    if not data_path:
+        return None
+    ds_key = _normalize_dataset_key(data_path)
+    for m_cand in (
+        os.path.join(data_path, "sim_manifest.json"),
+        os.path.join(ds_key, "sim_manifest.json"),
+        os.path.join(ds_key, "raw", "sim_manifest.json"),
+    ):
+        if os.path.isfile(m_cand):
+            return m_cand
+    return None
+
+
 def compute_skymap_from_inference_arrays(
     results: Dict[str, Any],
     gamma_cut: float = 0.5,
@@ -2795,6 +2813,7 @@ def compute_skymap_from_inference_arrays(
     bg_method: str = "ring",
     fov_half_width_deg: float = 1.8,
     bin_size_deg: float = 0.05,
+    manifest_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute 2D event count maps and Li & Ma (1983) significance map from inference outputs."""
     true_cls = np.asarray(results["true_class"], dtype=np.float64)
@@ -2867,43 +2886,175 @@ def compute_irf_and_spectrum_from_arrays(
     bg_method: str = "ring",
     fov_half_width_deg: float = 1.8,
     bin_size_deg: float = 0.05,
+    manifest_path: Optional[str] = None,
+    spectral_model: str = "power_law",
+    e_min_fit_gev: Optional[float] = None,
+    disjoint_closure: bool = True,
+    alpha_exp: float = 0.2,
 ) -> Dict[str, Any]:
-    """Compute A_eff, Migration Matrix, Forward-Folded Fit, and Unfolded SED from inference arrays."""
-    gamma_mask = results["true_class"] == 1.0
+    """Compute rectangular (80x20) IRFs, ON/OFF W-stat Forward-Folded Fit, and Upper-Limit SED."""
+    from analysis.irf import (
+        N_TRUE_ENERGY_BINS,
+        build_effective_area_from_manifest,
+        compute_energy_threshold,
+    )
+    from analysis.spectral_fit import (
+        _session_exposure_weights,
+        _stratified_class_split,
+        compute_cosmic_ray_background_counts,
+        compute_forward_folded_sed,
+    )
+
+    true_cls = np.asarray(results["true_class"], dtype=np.float64)
+    all_true_e = np.asarray(results["true_energy_gev"], dtype=np.float64)
+    all_reco_e = np.asarray(results["reco_energy_gev"], dtype=np.float64)
+    all_scores = np.asarray(results["pred_class_score"], dtype=np.float64)
+
+    gamma_mask = true_cls == 1.0
     if not np.any(gamma_mask):
         raise ValueError("Dataset contains no gamma events (label == 1).")
 
-    gamma_true_e = results["true_energy_gev"][gamma_mask]
-    gamma_reco_e = results["reco_energy_gev"][gamma_mask]
-    gamma_score = results["pred_class_score"][gamma_mask]
-    passed = _gamma_classification_cut(gamma_score, threshold=gamma_cut)
-    if not np.any(passed):
+    all_passed = _gamma_classification_cut(all_scores, threshold=gamma_cut)
+    gamma_true_e = all_true_e[gamma_mask]
+    passed_gamma = all_passed[gamma_mask]
+    if not np.any(passed_gamma):
         raise ValueError(f"No gamma events survived gamma classification cut >= {gamma_cut:.2f}.")
 
-    n_thrown = max(int(n_thrown_gammas), int(np.sum(gamma_mask)))
-    aeff = build_effective_area(
-        gamma_true_e,
-        passed,
-        n_thrown,
-        impact_radius_m=impact_radius_m,
-        e_min=e_min_gev,
-        e_max=e_max_gev,
-        gen_index=gen_index,
-    )
+    manifest = None
+    if manifest_path and os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                raw_manifest = json.load(mf)
+            # Keep only sessions whose energy range is represented in the evaluated sample
+            min_eval_e = float(np.min(gamma_true_e))
+            max_eval_e = float(np.max(gamma_true_e))
+            active_sessions = []
+            for s in raw_manifest.get("sessions") or []:
+                sp = s.get("params") or {}
+                s_emin = float(sp.get("e_min", e_min_gev))
+                s_emax = float(sp.get("e_max", e_max_gev))
+                if s_emax > min_eval_e * 1.001 and s_emin < max_eval_e * 0.999:
+                    active_sessions.append(s)
+            if active_sessions:
+                manifest = {**raw_manifest, "sessions": active_sessions}
+        except Exception:
+            manifest = None
+
+    # Stratified disjoint 50/50 split across log(E_true) for both gammas and hadrons
+    n_g = int(np.sum(gamma_mask))
+    use_disjoint = bool(disjoint_closure and int(np.sum(passed_gamma)) >= 40 and n_g >= 80)
+    if use_disjoint:
+        rng_split = np.random.default_rng(42)
+        irf_full, obs_full = _stratified_class_split(true_cls, all_true_e, 0.5, rng_split)
+        irf_g = irf_full & gamma_mask
+        obs_g = obs_full & gamma_mask
+        irf_frac = max(float(np.sum(irf_g)) / float(n_g), 1e-6)
+        obs_frac = max(float(np.sum(obs_g)) / float(n_g), 1e-6)
+    else:
+        irf_full = np.ones(len(true_cls), dtype=bool)
+        obs_full = np.ones(len(true_cls), dtype=bool)
+        irf_g = gamma_mask.copy()
+        obs_g = gamma_mask.copy()
+        irf_frac = 1.0
+        obs_frac = 1.0
+
+    val_frac = float(results.get("val_fraction", 1.0)) if "val_fraction" in results else 1.0
+    # Contract: n_thrown_gammas is the thrown count corresponding to `results`
+    n_thrown = max(int(n_thrown_gammas), n_g)
+
+    scaled_manifest_obs = None
+    if manifest and manifest.get("sessions"):
+        scaled_manifest_irf = {
+            **manifest,
+            "sessions": [
+                {
+                    **s,
+                    "gammas_thrown_session": max(
+                        1, int(round(int(s.get("gammas_thrown_session", 0)) * val_frac * irf_frac))
+                    ),
+                    "hadrons_thrown_session": max(
+                        0, int(round(int(s.get("hadrons_thrown_session", 0)) * val_frac * irf_frac))
+                    ),
+                }
+                for s in manifest["sessions"]
+            ],
+        }
+        scaled_manifest_obs = {
+            **manifest,
+            "sessions": [
+                {
+                    **s,
+                    "gammas_thrown_session": max(
+                        1, int(round(int(s.get("gammas_thrown_session", 0)) * val_frac * obs_frac))
+                    ),
+                    "hadrons_thrown_session": max(
+                        0, int(round(int(s.get("hadrons_thrown_session", 0)) * val_frac * obs_frac))
+                    ),
+                }
+                for s in manifest["sessions"]
+            ],
+        }
+        try:
+            aeff = build_effective_area_from_manifest(
+                scaled_manifest_irf,
+                all_true_e[irf_g],
+                all_passed[irf_g],
+                n_bins=N_TRUE_ENERGY_BINS,
+            )
+            aeff_reco_grid = build_effective_area_from_manifest(
+                scaled_manifest_irf,
+                all_true_e[irf_g],
+                all_passed[irf_g],
+                n_bins=N_ENERGY_BINS,
+            )
+        except Exception:
+            manifest = None
+            scaled_manifest_obs = None
+
+    if not (manifest and manifest.get("sessions")):
+        n_irf_thrown = max(int(round(n_thrown * irf_frac)), int(np.sum(irf_g)))
+        aeff = build_effective_area(
+            all_true_e[irf_g],
+            all_passed[irf_g],
+            n_irf_thrown,
+            impact_radius_m=impact_radius_m,
+            e_min=e_min_gev,
+            e_max=e_max_gev,
+            gen_index=gen_index,
+            n_bins=N_TRUE_ENERGY_BINS,
+        )
+        aeff_reco_grid = build_effective_area(
+            all_true_e[irf_g],
+            all_passed[irf_g],
+            n_irf_thrown,
+            impact_radius_m=impact_radius_m,
+            e_min=e_min_gev,
+            e_max=e_max_gev,
+            gen_index=gen_index,
+            n_bins=N_ENERGY_BINS,
+        )
+
+    irf_sel = irf_g & all_passed
     migration = build_energy_migration_matrix(
-        gamma_true_e[passed],
-        gamma_reco_e[passed],
-        e_min=e_min_gev,
-        e_max=e_max_gev,
+        all_true_e[irf_sel],
+        all_reco_e[irf_sel],
+        e_min=float(aeff["bin_edges"][0]),
+        e_max=float(aeff["bin_edges"][-1]),
+        true_bin_edges=aeff["bin_edges"],
+        n_reco_bins=N_ENERGY_BINS,
     )
 
-    bin_edges_gev = aeff["bin_edges"]
+    bin_edges_gev = migration["reco_bin_edges"]
     bin_edges_tev = bin_edges_gev / 1000.0
-    bin_centres_tev = aeff["bin_centres"] / 1000.0
+    bin_centres_tev = migration["reco_bin_centres"] / 1000.0
     bin_widths_tev = np.diff(bin_edges_tev)
 
-    sel_true_e = gamma_true_e[passed]
-    sel_reco_e = gamma_reco_e[passed]
+    obs_sel_g = obs_g & all_passed
+    sel_true_e = all_true_e[obs_sel_g]
+    sel_reco_e = all_reco_e[obs_sel_g]
+
+    n_off_obs = None
+    extra_mc_var = None
 
     if spectrum_mode == "raw_mc":
         n_obs, _ = np.histogram(sel_reco_e, bins=bin_edges_gev)
@@ -2911,31 +3062,93 @@ def compute_irf_and_spectrum_from_arrays(
         n_obs = n_obs.astype(np.float64)
         n_true_sel = n_true_sel.astype(np.float64)
         raw_reco_counts = n_obs.copy()
-        # Normalize raw MC spectrum as if thrown total corresponds to target integral over obs_time_s
-        thrown_area_m2 = float(aeff["thrown_area_m2"])
-        if abs(gen_index - 1.0) < 1e-5:
-            norm_gen = n_thrown / np.log(e_max_gev / e_min_gev)
+        if scaled_manifest_obs is not None:
+            # Fit effective (sim_f0, sim_alpha) to the multi-session thrown exposure rate
+            aeff_obs_grid = build_effective_area_from_manifest(
+                scaled_manifest_obs, all_true_e[obs_g], all_passed[obs_g], n_bins=N_ENERGY_BINS
+            )
+            exp_obs = aeff_obs_grid["exposure"]
+            pos_exp = exp_obs > 0
+            thrown_flux_tev = np.where(pos_exp, exp_obs / np.maximum(bin_widths_tev * obs_time_s, 1e-12), 0.0)
+            if int(np.sum(pos_exp)) >= 2:
+                lx = np.log(bin_centres_tev[pos_exp])
+                ly = np.log(np.maximum(thrown_flux_tev[pos_exp], 1e-30))
+                slope, intercept = np.polyfit(lx, ly, 1)
+                sim_alpha = float(np.clip(-slope, 0.5, 5.0))
+                sim_f0 = float(np.exp(intercept))
+            else:
+                sim_alpha = float(gen_index)
+                sim_f0 = float(target_f0)
         else:
-            norm_gen = n_thrown * (1.0 - gen_index) / (e_max_gev ** (1.0 - gen_index) - e_min_gev ** (1.0 - gen_index))
-        # C_gen in TeV^{-1} = norm_gen * 1000^{1 - gen_index}
-        sim_f0 = (norm_gen * (1000.0 ** (1.0 - gen_index))) / max(thrown_area_m2 * obs_time_s, 1e-12)
-        sim_alpha = gen_index
+            thrown_area_m2 = float(aeff.get("thrown_area_m2", np.pi * impact_radius_m ** 2))
+            n_obs_thrown = max(int(round(n_thrown * obs_frac)), int(np.sum(obs_g)))
+            if abs(gen_index - 1.0) < 1e-5:
+                norm_gen = n_obs_thrown / np.log(e_max_gev / e_min_gev)
+            else:
+                norm_gen = n_obs_thrown * (1.0 - gen_index) / (e_max_gev ** (1.0 - gen_index) - e_min_gev ** (1.0 - gen_index))
+            sim_f0 = (norm_gen * (1000.0 ** (1.0 - gen_index))) / max(thrown_area_m2 * obs_time_s, 1e-12)
+            sim_alpha = float(gen_index)
     else:
-        # Reweight MC events from E^{-gen_index} thrown spectrum to physical source spectrum dN/dE = f0 * (E/1 TeV)^(-alpha)
-        thrown_area_m2 = float(aeff["thrown_area_m2"])
-        if abs(gen_index - 1.0) < 1e-5:
-            c_gen = n_thrown / np.log(e_max_gev / e_min_gev)
-        else:
-            c_gen = n_thrown * (1.0 - gen_index) / (e_max_gev ** (1.0 - gen_index) - e_min_gev ** (1.0 - gen_index))
-        mc_pdf_per_gev = c_gen * (sel_true_e ** (-gen_index))
+        exp_density = _session_exposure_weights(
+            sel_true_e,
+            scaled_manifest_obs,
+            n_thrown,
+            e_min_gev,
+            e_max_gev,
+            gen_index,
+            impact_radius_m,
+            1.0 if scaled_manifest_obs is not None else obs_frac,
+        )
         src_flux_per_m2_s_gev = target_f0 * ((sel_true_e / 1000.0) ** (-target_alpha)) / 1000.0
-        event_weights = (obs_time_s * thrown_area_m2 * src_flux_per_m2_s_gev) / np.clip(mc_pdf_per_gev, 1e-30, None)
-
-        n_obs, _ = np.histogram(sel_reco_e, bins=bin_edges_gev, weights=event_weights)
+        event_weights = (obs_time_s * src_flux_per_m2_s_gev) / exp_density
+        mu_reco, _ = np.histogram(sel_reco_e, bins=bin_edges_gev, weights=event_weights)
         n_true_sel, _ = np.histogram(sel_true_e, bins=bin_edges_gev, weights=event_weights)
         raw_reco_counts, _ = np.histogram(sel_reco_e, bins=bin_edges_gev)
+
+        t_idx = np.clip(np.digitize(sel_true_e, aeff["bin_edges"]) - 1, 0, len(aeff["aeff"]) - 1)
+        p_eff = np.clip(aeff["n_selected"][t_idx] / np.maximum(aeff["n_simulated"][t_idx], 1.0), 0.0, 0.99)
+        var_obs_mc, _ = np.histogram(sel_reco_e, bins=bin_edges_gev, weights=(event_weights ** 2) * (1.0 - p_eff))
+
+        # Reweight surviving diffuse cosmic-ray hadrons to E^{-2.7} ON/OFF W-stat background
+        hadron_mask = true_cls == 0.0
+        obs_sel_h = obs_full & hadron_mask & all_passed
+        mu_bg_on = np.zeros_like(mu_reco)
+        var_bg_mc = np.zeros_like(mu_reco)
+        if np.any(obs_sel_h):
+            n_h_est = int(round(n_thrown * (float(np.sum(hadron_mask)) / max(float(n_g), 1.0))))
+            mu_bg_on, var_bg_mc = compute_cosmic_ray_background_counts(
+                all_true_e[obs_sel_h],
+                all_reco_e[obs_sel_h],
+                bin_edges_gev,
+                obs_time_s,
+                manifest=scaled_manifest_obs,
+                n_thrown_hadrons=n_h_est,
+                hadron_e_min_gev=e_min_gev,
+                hadron_e_max_gev=e_max_gev,
+                hadron_gen_index=gen_index,
+                impact_radius_m=impact_radius_m,
+                theta_cut_deg=theta_cut_deg,
+                split_fraction=1.0 if scaled_manifest_obs is not None else obs_frac,
+            )
+
+        rng_pois = np.random.default_rng(12345)
+        n_obs = rng_pois.poisson(np.clip(mu_reco + mu_bg_on, 0.0, None)).astype(np.float64)
+        if np.any(mu_bg_on > 0.0):
+            n_off_obs = rng_pois.poisson(np.clip(mu_bg_on / float(alpha_exp), 0.0, None)).astype(np.float64)
+        extra_mc_var = var_obs_mc + var_bg_mc
         sim_f0 = float(target_f0)
         sim_alpha = float(target_alpha)
+
+    if e_min_fit_gev is None:
+        th = compute_energy_threshold(
+            aeff,
+            spectral_index=sim_alpha,
+            true_energies_gev=all_true_e[irf_sel],
+            reco_energies_gev=all_reco_e[irf_sel],
+        )
+        cand_emin = th["e_safe_gev"]
+        if cand_emin is not None and int(np.sum(migration["reco_bin_centres"] >= cand_emin)) >= 4:
+            e_min_fit_gev = cand_emin
 
     fit = fit_spectrum(
         n_obs,
@@ -2944,29 +3157,33 @@ def compute_irf_and_spectrum_from_arrays(
         obs_time_s,
         f0_init=max(sim_f0, 1e-12),
         alpha_init=sim_alpha,
+        n_off=n_off_obs,
+        alpha_exp=alpha_exp,
+        model=spectral_model,
+        e_min_fit_gev=e_min_fit_gev,
+        include_irf_variance=(spectrum_mode != "raw_mc"),
+        extra_mc_var=extra_mc_var,
+        min_mc_counts=3 if spectrum_mode != "raw_mc" else 1,
     )
 
-    # Unfolded differential flux points
-    valid_unfold = (aeff["aeff"] > 0) & (n_obs > 0)
-    unfolded_flux = np.zeros(N_ENERGY_BINS, dtype=np.float64)
-    unfolded_err = np.zeros(N_ENERGY_BINS, dtype=np.float64)
+    sed = compute_forward_folded_sed(
+        n_obs,
+        aeff,
+        fit,
+        migration=migration,
+        n_off=n_off_obs,
+        alpha_exp=alpha_exp,
+        n_eff_counts=None if spectrum_mode != "raw_mc" else raw_reco_counts,
+    )
+    unfolded_flux = sed["flux"]
+    unfolded_err = sed["flux_err"]
+    unfolded_ul95 = sed["flux_ul95"]
+    valid_unfold = sed["valid"]
+    is_ul_unfold = sed["is_ul"]
+
     true_binned_flux = np.zeros(N_ENERGY_BINS, dtype=np.float64)
-
-    denom = np.where(valid_unfold, aeff["aeff"] * bin_widths_tev * obs_time_s, 1.0)
-    unfolded_flux[valid_unfold] = n_obs[valid_unfold] / denom[valid_unfold]
-    rel_count_err = np.where(raw_reco_counts > 0, 1.0 / np.sqrt(np.maximum(raw_reco_counts, 1)), 1.0)
-    rel_aeff_err = np.divide(
-        aeff["aeff_err"],
-        aeff["aeff"],
-        out=np.zeros_like(aeff["aeff"], dtype=np.float64),
-        where=aeff["aeff"] > 0,
-    )
-    unfolded_err[valid_unfold] = unfolded_flux[valid_unfold] * np.sqrt(
-        rel_count_err[valid_unfold] ** 2 + rel_aeff_err[valid_unfold] ** 2
-    )
-
-    valid_true = (aeff["aeff"] > 0) & (n_true_sel > 0)
-    denom_t = np.where(valid_true, aeff["aeff"] * bin_widths_tev * obs_time_s, 1.0)
+    valid_true = (aeff_reco_grid["aeff"] > 0) & (n_true_sel > 0)
+    denom_t = np.where(valid_true, aeff_reco_grid["aeff"] * bin_widths_tev * obs_time_s, 1.0)
     true_binned_flux[valid_true] = n_true_sel[valid_true] / denom_t[valid_true]
 
     res_binned = _compute_binned_resolution(sel_true_e, sel_reco_e, n_bins=12)
@@ -2977,34 +3194,41 @@ def compute_irf_and_spectrum_from_arrays(
         bg_method=bg_method,
         fov_half_width_deg=fov_half_width_deg,
         bin_size_deg=bin_size_deg,
+        manifest_path=manifest_path,
     )
 
     out = {
         "aeff": aeff,
+        "aeff_reco_grid": aeff_reco_grid,
         "migration": migration,
         "fit": fit,
         "n_obs": n_obs,
+        "n_off": n_off_obs,
+        "alpha_exp": float(alpha_exp),
         "n_true_sel": n_true_sel,
         "raw_reco_counts": raw_reco_counts,
         "bin_centres_tev": bin_centres_tev,
         "bin_edges_tev": bin_edges_tev,
         "unfolded_flux": unfolded_flux,
         "unfolded_err": unfolded_err,
+        "unfolded_ul95": unfolded_ul95,
         "valid_unfold": valid_unfold,
+        "is_ul_unfold": is_ul_unfold,
         "true_binned_flux": true_binned_flux,
         "valid_true": valid_true,
         "sim_f0": sim_f0,
         "sim_alpha": sim_alpha,
         "obs_time_s": obs_time_s,
         "gamma_cut": gamma_cut,
-        "n_gammas_total": int(np.sum(gamma_mask)),
-        "n_gammas_selected": int(np.sum(passed)),
+        "n_gammas_total": n_g,
+        "n_gammas_selected": int(np.sum(passed_gamma)),
         "binned_resolution": res_binned,
         "true_energy_gev": sel_true_e,
         "reco_energy_gev": sel_reco_e,
         "crab_veritas": (CRAB_F0_VERITAS, CRAB_INDEX_VERITAS),
         "crab_magic": (CRAB_F0_MAGIC, CRAB_INDEX_MAGIC),
         "skymap": skymap,
+        "manifest_path": manifest_path,
     }
     _apply_provenance(out, results)
     return out
@@ -3330,6 +3554,7 @@ class AnalysisIRFSpectralWorker(QThread):
             else:
                 results["directions_estimated"] = True
 
+        manifest_path = _find_sim_manifest_path(test_data_path)
         self.progress.emit(80, "Computing IRFs, Sky Maps & Li & Ma Significance...")
         try:
             analysis_out = compute_irf_and_spectrum_from_arrays(
@@ -3348,6 +3573,7 @@ class AnalysisIRFSpectralWorker(QThread):
                 bg_method=bg_method,
                 fov_half_width_deg=fov_half_width_deg,
                 bin_size_deg=bin_size_deg,
+                manifest_path=manifest_path,
             )
             analysis_out["cached_inference"] = results
             analysis_out["n_thrown_gammas"] = max(n_thrown_gammas, int(np.sum(results["true_class"] == 1.0)))
