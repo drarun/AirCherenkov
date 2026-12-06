@@ -25,6 +25,9 @@ M_ELECTRON_GEV: float = 0.000511
 M_MUON_GEV: float = 0.105658
 M_PION_CHARGED_GEV: float = 0.139570
 M_PION_ZERO_GEV: float = 0.134977
+M_PROTON_GEV: float = 0.938272
+MIN_PROTON_INTERACTION_GEV: float = 1.23  # m_p + ~0.29 GeV pion production threshold
+MIN_PION_INTERACTION_GEV: float = 0.30
 C_TAU_PION_M: float = 7.8045  # Charged pion proper decay length c*tau (m)
 C_TAU_MUON_M: float = 658.65  # Muon proper decay length c*tau (m)
 
@@ -46,6 +49,38 @@ BREM_SOFT_LOSS_PER_X0: float = (
     (4.0 / 3.0) * (BREM_K_MIN - 0.5 * BREM_K_MIN ** 2)
     + (1.0 / 3.0) * (BREM_K_MIN ** 3)
 )
+
+# v3.0: absolute hard-photon threshold for discrete bremsstrahlung. The fractional
+# cutoff is energy dependent, k_min(E) = BREM_PHOTON_MIN_GEV / E, so every photon
+# above 40 MeV is tracked as a sub-cascade seed instead of being absorbed into the
+# continuous soft loss (the fixed k_min = 0.15 above discarded up to 15% of E per
+# emission). Electrons below E_c keep radiating; for E <= 40 MeV the full
+# Bethe-Heitler radiative loss is applied continuously.
+BREM_PHOTON_MIN_GEV: float = 0.040
+# Maximum slant grammage per e+- transport step (Cherenkov segment / MCS fidelity)
+EM_MAX_STEP_GCM2: float = 15.0
+# Discrete emission is disabled when k_min(E) exceeds this value (rate -> 0)
+BREM_K_MIN_DISCRETE_MAX: float = 0.99
+
+
+def brem_hard_rate_per_x0(k_min: torch.Tensor) -> torch.Tensor:
+    """Discrete hard bremsstrahlung rate per X0 for photons with k in [k_min, 1]."""
+    k = torch.clamp(k_min, min=1.0e-12, max=1.0)
+    return (
+        (4.0 / 3.0) * torch.log(1.0 / k)
+        - (4.0 / 3.0) * (1.0 - k)
+        + 0.5 * (1.0 - k * k)
+    )
+
+
+def brem_soft_loss_per_x0(k_min: torch.Tensor) -> torch.Tensor:
+    """Continuous fractional radiative loss per X0 from photons with k < k_min.
+
+    brem_soft_loss_per_x0(1) == 1 (full Bethe-Heitler radiative stopping power).
+    """
+    k = torch.clamp(k_min, min=0.0, max=1.0)
+    return (4.0 / 3.0) * (k - 0.5 * k * k) + (1.0 / 3.0) * k ** 3
+
 
 LAMBDA_PROTON_GCM2: float = 90.0
 LAMBDA_PION_GCM2: float = 120.0
@@ -194,7 +229,7 @@ def sample_bremsstrahlung_k(
     n: int,
     device: torch.device | str | None = None,
     dtype: torch.dtype = torch.float32,
-    k_min: float = BREM_K_MIN,
+    k_min: float | torch.Tensor = BREM_K_MIN,
 ) -> torch.Tensor:
     """Sample fractional hard bremsstrahlung photon energy k in [k_min, 1] from
     complete-screening Bethe-Heitler:
@@ -203,26 +238,39 @@ def sample_bremsstrahlung_k(
 
     Uses proposal k = k_min ** (1 - r) with r ~ Uniform(0, 1) and envelope weight
     g(k) = ((4/3) * (1 - k) + k^2) / (4/3) <= 1.0. Clamped to [k_min, 1 - 1e-4].
+
+    ``k_min`` may be a scalar or a per-particle tensor of shape (n,), as used for
+    the energy-dependent absolute photon threshold k_min(E) = 40 MeV / E.
     """
-    if not (0.0 < k_min < 1.0):
-        raise ValueError(f"k_min must be in (0, 1), got {k_min}")
     if n <= 0:
         return torch.empty(0, device=device, dtype=dtype)
 
-    log_k_min = math.log(k_min)
+    if isinstance(k_min, torch.Tensor):
+        k_min_t = k_min.to(device=device, dtype=dtype).reshape(-1)
+        if k_min_t.numel() != n:
+            raise ValueError(f"k_min tensor must have {n} elements, got {k_min_t.numel()}")
+        if bool(((k_min_t <= 0.0) | (k_min_t >= 1.0)).any()):
+            raise ValueError("k_min values must be in (0, 1)")
+    else:
+        if not (0.0 < k_min < 1.0):
+            raise ValueError(f"k_min must be in (0, 1), got {k_min}")
+        k_min_t = torch.full((n,), float(k_min), device=device, dtype=dtype)
+
+    log_k_min = torch.log(k_min_t)
     k_out = torch.empty(n, device=device, dtype=dtype)
     pending = torch.arange(n, device=device)
 
     while pending.numel() > 0:
         m = pending.numel()
         r = torch.rand(m, device=device, dtype=dtype)
-        k_try = torch.exp((1.0 - r) * log_k_min)
+        k_try = torch.exp((1.0 - r) * log_k_min[pending])
         g = ((4.0 / 3.0) * (1.0 - k_try) + k_try * k_try) / (4.0 / 3.0)
         accept = torch.rand(m, device=device, dtype=dtype) <= g
         k_out[pending[accept]] = k_try[accept]
         pending = pending[~accept]
 
-    return torch.clamp(k_out, min=k_min, max=max(k_min, 1.0 - 1e-4))
+    upper = torch.clamp(torch.full_like(k_min_t, 1.0 - 1e-4), min=k_min_t)
+    return torch.minimum(torch.maximum(k_out, k_min_t), upper)
 
 
 # ---------------------------------------------------------------------------
@@ -240,8 +288,15 @@ def sample_hadronic_interaction(
     pz_h: torch.Tensor,
     gen_h: torch.Tensor,
     evt_h: torch.Tensor,
+    *,
+    include_nuclear_recoil: bool = True,
 ) -> list[torch.Tensor]:
     """Sample hadronic interaction secondaries (leading hadron + secondary pions).
+
+    Uses kinetic energy ``E_kin = E_h - m_parent``, optional invisible nuclear
+    binding/recoil loss ``f_invis`` (0.25 below 100 GeV tapering to 0.10 above
+    1 TeV), and stochastic Gamma-Poisson (KNO) pion multiplicity without an
+    artificial 12-pion cap.
 
     Returns a list of 10-column particle state tensors with layout:
         [PID, E, x, y, z, px, py, pz, gen, evt]
@@ -253,6 +308,14 @@ def sample_hadronic_interaction(
         return []
 
     pid_f = pid_h.to(device=device, dtype=dtype)
+    is_proton = pid_h.to(torch.int32) == 3
+    m_parent = torch.where(
+        is_proton,
+        torch.full_like(E_h, M_PROTON_GEV),
+        torch.full_like(E_h, M_PION_CHARGED_GEV),
+    )
+    E_kin = torch.clamp(E_h - m_parent, min=0.0)
+
     x_f = x_h.to(device=device, dtype=dtype)
     y_f = y_h.to(device=device, dtype=dtype)
     z_f = z_h.to(device=device, dtype=dtype)
@@ -264,9 +327,9 @@ def sample_hadronic_interaction(
 
     out: list[torch.Tensor] = []
 
-    # 1. Leading hadron: inelasticity K ~ Uniform(0.3, 0.7)
+    # 1. Leading hadron: inelasticity K ~ Uniform(0.3, 0.7) on kinetic energy
     inelasticity = 0.3 + 0.4 * torch.rand(n, device=device, dtype=dtype)
-    E_lead = (1.0 - inelasticity) * E_h
+    E_lead = m_parent + (1.0 - inelasticity) * E_kin
     pT_lead = torch.empty(n, device=device, dtype=dtype).exponential_() * 0.35
     theta_lead = torch.clamp(pT_lead / torch.clamp(E_lead, min=0.2), max=0.5)
     phi_lead = torch.rand(n, device=device, dtype=dtype) * (2.0 * math.pi)
@@ -278,17 +341,22 @@ def sample_hadronic_interaction(
     )
     out.append(lead)
 
-    # 2. Secondary pions sharing E_avail = K * E_h
-    E_avail = inelasticity * E_h
-    n_pi = torch.clamp(
-        torch.round(2.5 + 1.8 * torch.log(torch.clamp(E_h, min=1.0))),
-        min=3.0,
-        max=12.0,
-    ).to(torch.int64)
+    # 2. Secondary pions sharing E_avail = K * E_kin * (1 - f_invis)
+    if include_nuclear_recoil:
+        log10_ekin = torch.log10(torch.clamp(E_kin, min=10.0))
+        f_invis = 0.25 - 0.15 * torch.clamp(log10_ekin - 2.0, min=0.0, max=1.0)
+    else:
+        f_invis = torch.zeros_like(E_kin)
 
-    max_pi = 12
-    slot_idx = torch.arange(max_pi, device=device).unsqueeze(0)  # (1, 12)
-    slot_active = slot_idx < n_pi.unsqueeze(1)  # (n, 12)
+    E_avail = inelasticity * E_kin * (1.0 - f_invis)
+    mean_n = torch.clamp(2.5 + 1.8 * torch.log(torch.clamp(E_kin, min=0.3)), min=2.0)
+    k_kno = torch.full_like(mean_n, 4.0)
+    gamma_rate = torch.distributions.Gamma(k_kno, k_kno / mean_n).sample()
+    n_pi = torch.clamp(torch.poisson(gamma_rate), min=2.0, max=64.0).to(torch.int64)
+
+    max_pi = int(n_pi.max().item())
+    slot_idx = torch.arange(max_pi, device=device).unsqueeze(0)  # (1, max_pi)
+    slot_active = slot_idx < n_pi.unsqueeze(1)  # (n, max_pi)
 
     weights = torch.empty((n, max_pi), device=device, dtype=dtype).exponential_()
     weights = torch.where(
@@ -401,3 +469,60 @@ def sample_pion_decay_to_muon(
         ],
         dim=1,
     )
+
+
+def sample_pi0_decay_to_gammas(
+    E_pi0: torch.Tensor,
+    x_pi0: torch.Tensor,
+    y_pi0: torch.Tensor,
+    z_pi0: torch.Tensor,
+    px_pi0: torch.Tensor,
+    py_pi0: torch.Tensor,
+    pz_pi0: torch.Tensor,
+    gen_pi0: torch.Tensor,
+    evt_pi0: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample exact relativistic two-body decay pi0 -> gamma + gamma.
+
+    Samples isotropic rest-frame ``cos(theta*) ~ Uniform(-1, 1)`` and returns
+    ``(gamma_1, gamma_2)`` 10-column state tensors with ``pid = 0.0``.
+    """
+    device = E_pi0.device
+    dtype = E_pi0.dtype
+    n = E_pi0.shape[0]
+    if n == 0:
+        empty = torch.empty((0, 10), device=device, dtype=dtype)
+        return empty, empty
+
+    x_f = x_pi0.to(device=device, dtype=dtype)
+    y_f = y_pi0.to(device=device, dtype=dtype)
+    z_f = z_pi0.to(device=device, dtype=dtype)
+    px_f = px_pi0.to(device=device, dtype=dtype)
+    py_f = py_pi0.to(device=device, dtype=dtype)
+    pz_f = pz_pi0.to(device=device, dtype=dtype)
+    gen_new = gen_pi0.to(device=device, dtype=dtype) + 1.0
+    evt_f = evt_pi0.to(device=device, dtype=dtype)
+
+    beta = torch.sqrt(
+        torch.clamp(
+            1.0 - (M_PION_ZERO_GEV / torch.clamp(E_pi0, min=M_PION_ZERO_GEV)) ** 2,
+            min=0.0,
+        )
+    )
+    cos_star = 2.0 * torch.rand(n, device=device, dtype=dtype) - 1.0
+    sin_star = torch.sqrt(torch.clamp(1.0 - cos_star * cos_star, min=0.0))
+
+    E_g1 = 0.5 * E_pi0 * (1.0 + beta * cos_star)
+    E_g2 = E_pi0 - E_g1
+    p_perp = 0.5 * M_PION_ZERO_GEV * sin_star
+    theta1 = torch.asin(torch.clamp(p_perp / torch.clamp(E_g1, min=1e-4), min=0.0, max=1.0))
+    theta2 = torch.asin(torch.clamp(p_perp / torch.clamp(E_g2, min=1e-4), min=0.0, max=1.0))
+    phi = torch.rand(n, device=device, dtype=dtype) * (2.0 * math.pi)
+
+    px1, py1, pz1 = apply_angular_kick(px_f, py_f, pz_f, theta1, phi)
+    px2, py2, pz2 = apply_angular_kick(px_f, py_f, pz_f, theta2, phi + math.pi)
+
+    zeros = torch.zeros_like(E_g1)
+    g1 = torch.stack([zeros, E_g1, x_f, y_f, z_f, px1, py1, pz1, gen_new, evt_f], dim=1)
+    g2 = torch.stack([zeros, E_g2, x_f, y_f, z_f, px2, py2, pz2, gen_new, evt_f], dim=1)
+    return g1, g2

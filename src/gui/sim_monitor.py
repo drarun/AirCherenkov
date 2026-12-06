@@ -847,16 +847,6 @@ if HAS_PYSIDE6:
             self.fig.tight_layout()
             self.canvas.draw_idle()
 
-            if snap.sample_energies is not None and len(snap.sample_energies) > 0:
-                self.cohort_data_ready.emit(
-                    {
-                        "energies": snap.sample_energies,
-                        "labels": snap.sample_labels,
-                        "impact_x": snap.sample_impact_x,
-                        "impact_y": snap.sample_impact_y,
-                    }
-                )
-
         @Slot(bool)
         def _on_auto_toggled(self, checked: bool) -> None:
             if checked:

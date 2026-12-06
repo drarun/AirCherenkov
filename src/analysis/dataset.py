@@ -1,6 +1,8 @@
 import concurrent.futures
 import multiprocessing
 import os
+import re
+import zlib
 import torch
 import numpy as np
 from typing import List, Callable, Union
@@ -18,7 +20,7 @@ from analysis.io import BaseDataReader, TraceProcessor
 from analysis.graph import GraphBuilder
 
 _WORKER_CACHE = {}
-_CHUNK_CACHE_SCHEMA = 37
+_CHUNK_CACHE_SCHEMA = 38
 
 
 def _get_worker_geometry():
@@ -58,6 +60,13 @@ def _process_sim_chunk_file(raw_file: str, cache_dir: str, arr_cx: float, arr_cy
     from recon.ml_stereo import StereoEnergyRegressor, extract_stereo_features
 
     cam, telescopes, pixel_x, pixel_y, n_pix, trigger = _get_worker_geometry()
+    adj_mat = cam.get_neighbor_matrix()
+    m_chunk = re.search(r"(\d+)\.pt$", os.path.basename(raw_file))
+    chunk_id_int = (
+        int(m_chunk.group(1))
+        if m_chunk is not None
+        else (zlib.crc32(os.path.basename(raw_file).encode("utf-8")) & 0x7FFFFFFF)
+    )
     sim_data = torch.load(raw_file, map_location="cpu", weights_only=False)
     chunk_data = []
 
@@ -67,6 +76,7 @@ def _process_sim_chunk_file(raw_file: str, cache_dir: str, arr_cx: float, arr_cy
             gains_all = np.asarray(evt["gain_flags"], dtype=np.float32)
             zen_deg = float(evt.get("zenith_deg", 30.0))
             azi_deg = float(evt.get("azimuth_deg", 0.0))
+            ac_coupled = bool(evt.get("ac_coupled", False))
 
             stereo_vec, restored_traces, dp_results, hillas_results = extract_stereo_features(
                 traces_all,
@@ -77,6 +87,7 @@ def _process_sim_chunk_file(raw_file: str, cache_dir: str, arr_cx: float, arr_cy
                 gain_flags=gains_all,
                 include_extended=True,
                 return_intermediates=True,
+                ac_coupled=ac_coupled,
             )
             if stereo_vec[56] < 0.5:
                 continue
@@ -117,8 +128,20 @@ def _process_sim_chunk_file(raw_file: str, cache_dir: str, arr_cx: float, arr_cy
                 h_wl = float(h_wid / max(h_len, 1e-4))
                 total_charge = float(h.size)
 
-                px_shifted = torch.tensor(pixel_x - cog_x, dtype=torch.float32).unsqueeze(1)
-                py_shifted = torch.tensor(pixel_y - cog_y, dtype=torch.float32).unsqueeze(1)
+                # Rotate coordinates into each telescope's canonical Hillas major-axis
+                # frame over 1-ring dilated pixels to remove cardinal-wobble leakage.
+                dilated_mask = dp.mask | np.any(adj_mat & dp.mask[None, :], axis=1)
+                psi = float(h.psi)
+                if float(dp.time_gradient) < 0.0:
+                    psi += np.pi
+                cos_psi = float(np.cos(psi))
+                sin_psi = float(np.sin(psi))
+                dx_pix = pixel_x - cog_x
+                dy_pix = pixel_y - cog_y
+                u_long = np.where(dilated_mask, dx_pix * cos_psi + dy_pix * sin_psi, 0.0)
+                u_trans = np.where(dilated_mask, -dx_pix * sin_psi + dy_pix * cos_psi, 0.0)
+                px_shifted = torch.tensor(u_long, dtype=torch.float32).unsqueeze(1)
+                py_shifted = torch.tensor(u_trans, dtype=torch.float32).unsqueeze(1)
                 px_squared = px_shifted ** 2
                 py_squared = py_shifted ** 2
                 pxy = px_shifted * py_shifted
@@ -156,7 +179,14 @@ def _process_sim_chunk_file(raw_file: str, cache_dir: str, arr_cx: float, arr_cy
                 combined_x = torch.cat(event_x_list, dim=0).half()
                 y_e = torch.log10(torch.tensor([evt["energy"]], dtype=torch.float32))
                 y_c = torch.tensor([evt["label"]], dtype=torch.float32)
-                chunk_data.append(Data(x=combined_x, y_energy=y_e, y_class=y_c))
+                chunk_data.append(
+                    Data(
+                        x=combined_x,
+                        y_energy=y_e,
+                        y_class=y_c,
+                        chunk_id=torch.tensor([chunk_id_int], dtype=torch.long),
+                    )
+                )
 
     torch.save(
         {

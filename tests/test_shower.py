@@ -130,16 +130,14 @@ def test_site_z_obs_and_b_field_z_up_conventions():
 
 def test_subcritical_electron_ionization_tail_tracks_down_to_20_mev():
     torch.manual_seed(101)
-    sim = ShowerSimulation('e-', energies=0.060, z_starts=5000.0, site='VERITAS')
+    sim = ShowerSimulation('e-', energies=0.035, z_starts=5000.0, site='VERITAS')
 
-    # Step 1: 60 MeV -> ~28.5 MeV over 15 g/cm^2; survives below 85 MeV critical energy
+    # <= 40 MeV: no discrete photon is allowed, so the electron is stepped with
+    # continuous ionization + full radiative loss in <= 15 g/cm^2 slices.
     sim.step()
-    assert sim.active.shape[0] == 1
-    E_after_1 = sim.active[0, 1].item()
-    assert sim.min_electron_energy <= E_after_1 < sim.critical_energy
     assert len(sim.c_segs_E) == 1
+    assert torch.cat(sim.c_segs_E).max().item() <= 0.035
 
-    # Continue until ranged out at 20 MeV
     for _ in range(10):
         if sim.active.shape[0] == 0:
             break
@@ -148,16 +146,67 @@ def test_subcritical_electron_ionization_tail_tracks_down_to_20_mev():
     assert sim.active.shape[0] == 0
     all_E = torch.cat(sim.c_segs_E, dim=0).cpu().numpy()
     all_mass = torch.cat(sim.c_segs_mass, dim=0).cpu().numpy()
-    assert len(all_E) >= 2
-    assert np.all(all_E < sim.critical_energy)
-    assert np.min(all_E) < 0.040
+    assert np.all(all_E < 0.035)
+    assert np.min(all_E) < 0.035
     np.testing.assert_allclose(all_mass, M_ELECTRON_GEV, rtol=1e-5)
+
+
+def test_subcritical_electrons_still_emit_hard_bremsstrahlung_photons():
+    """v3.0: no radiative shutoff below E_c = 85 MeV; >= 40 MeV photons are emitted."""
+    torch.manual_seed(202)
+    n = 4000
+    sim = ShowerSimulation(
+        primary_types=['e-'] * n, energies=[0.075] * n,
+        z_starts=[8000.0] * n, site='VERITAS',
+    )
+    sim.step()
+    act = sim.active.cpu().numpy()
+    photons = act[act[:, 0] == 0]
+    assert photons.shape[0] > 0, "Expected sub-E_c electrons to radiate photons"
+    assert np.all(photons[:, 1] >= sim.brem_photon_min_energy - 1e-6)
+
+
+def test_electron_steps_respect_em_step_cap():
+    torch.manual_seed(303)
+    n = 2000
+    sim = ShowerSimulation(
+        primary_types=['e-'] * n, energies=[50.0] * n,
+        z_starts=[20000.0] * n, site='VERITAS',
+    )
+    z0 = 20000.0
+    sim.step()
+    act = sim.active.cpu().numpy()
+    electrons = act[act[:, 0] != 0]
+    dX = vertical_grammage_np(electrons[:, 4]) - vertical_grammage_np(np.full(len(electrons), z0))
+    # Vertical primaries: slant grammage == vertical grammage (MCS cos-theta ~ 1)
+    assert np.max(dX) <= sim.em_max_step_gcm2 * 1.01
+
+
+def test_highland_displacement_angle_is_correlated_with_exit_angle():
+    torch.manual_seed(404)
+    n = 20000
+    sim = ShowerSimulation(
+        primary_types=['e-'] * n, energies=[0.5] * n,
+        z_starts=[6000.0] * n, site='VERITAS',
+    )
+    sim.B_field = torch.zeros_like(sim.B_field)
+    # Disable discrete emission so particle ordering is preserved through the step
+    sim.brem_photon_min_energy = 1.0e9
+    x0 = sim.active[:, 2].clone()
+    sim.step()
+    el = sim.active
+    assert el.shape[0] == n
+    # Lateral displacement over the step vs exit direction in x: rho ~ sqrt(3)/2
+    dx = (el[:, 2] - x0).cpu().numpy()
+    ux = el[:, 5].cpu().numpy()
+    rho = np.corrcoef(dx, ux)[0, 1]
+    assert 0.75 < rho < 0.95, f"Expected Highland correlation ~0.866, got {rho:.3f}"
 
 
 def test_10_gev_gamma_shower_produces_cherenkov_segments_and_photons():
     torch.manual_seed(123)
     sim = ShowerSimulation('gamma', energies=10.0, z_starts=40000.0, site='VERITAS')
-    sim.run(max_generations=60, verbose=False)
+    sim.run(max_generations=400, verbose=False)
 
     assert len(sim.c_segs_E) > 0
     seg_E = torch.cat(sim.c_segs_E, dim=0).cpu().numpy()
@@ -177,7 +226,7 @@ def test_1_tev_gamma_showers_have_physical_xmax():
         z_starts=[50000.0] * n_events,
         site='VERITAS',
     )
-    sim.run(max_generations=60, verbose=False)
+    sim.run(max_generations=400, verbose=False)
 
     event_medians = []
     for i in range(n_events):
@@ -208,7 +257,7 @@ def test_300_gev_proton_showers_produce_muon_segments():
         z_starts=[50000.0] * n_events,
         site='VERITAS',
     )
-    sim.run(max_generations=60, verbose=False)
+    sim.run(max_generations=400, verbose=False)
 
     assert len(sim.c_segs_mass) > 0
     all_mass = torch.cat(sim.c_segs_mass, dim=0).cpu().numpy()
@@ -260,3 +309,46 @@ def test_adaptive_cherenkov_packet_granularity(monkeypatch):
     assert [c['target_photons_per_packet'] for c in recorded_calls] == [5.0, 10.0, 25.0, 50.0]
     assert all(c['z_obs'] == pytest.approx(2200.0) for c in recorded_calls)
     assert recorded_calls[2]['seg_mass_gev'].item() == pytest.approx(M_MUON_GEV, rel=1e-5)
+
+
+def test_inclined_shower_ground_pool_centered_on_veritas_core():
+    torch.manual_seed(55)
+    z_obs = 1268.0
+    z_start = 40000.0
+    zen_rad = np.radians(30.0)
+    px = float(np.sin(zen_rad))
+    py = 0.0
+    pz = float(-np.cos(zen_rad))
+    x_init = (z_start - z_obs) * (px / pz)
+    y_init = 0.0
+
+    sim = ShowerSimulation(
+        primary_types=['gamma'],
+        energies=[50.0],
+        z_starts=[z_start],
+        site='VERITAS',
+        x_init=[x_init],
+        y_init=[y_init],
+        px_init=[px],
+        py_init=[py],
+        pz_init=[pz],
+    )
+    sim.run(max_generations=400, verbose=False)
+    photons = sim.cherenkov_photons_by_event[0]
+    assert photons['z_ground'] == pytest.approx(z_obs)
+    w = photons['weight'].astype(np.float64)
+    mean_x = float(np.sum(photons['x_ground'].astype(np.float64) * w) / np.sum(w))
+    assert abs(mean_x) < 100.0
+
+
+def test_sub_threshold_protons_do_not_produce_pions():
+    torch.manual_seed(66)
+    sim = ShowerSimulation(
+        primary_types=['proton'] * 50,
+        energies=[1.1] * 50,  # Below MIN_PROTON_INTERACTION_GEV = 1.23 GeV
+        z_starts=[5000.0] * 50,
+        site='VERITAS',
+    )
+    sim.step()
+    assert sim.active.shape[0] == 0
+    assert len(sim.c_segs_E) == 0

@@ -10,7 +10,7 @@ import os
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
-SIM_SCHEMA_VERSION = "v2.0"
+SIM_SCHEMA_VERSION = "v3.0"
 
 _SLOP_STRINGS = frozenset({"", "unknown", "none", "null", "nan", "n/a", "na", "undefined"})
 

@@ -228,3 +228,28 @@ def test_evaluate_array_trigger_compact_scattered_and_low_gain():
         min_pixels=2,
         min_telescopes=2,
     ) == (True, 2)
+
+
+def test_connected_pattern_mode_accepts_collinear_triplet_and_cfd_reduces_walk():
+    camera = Camera(n_rings=2, pixel_size=0.1)
+    trig_clique = CameraTrigger(
+        camera.pixel_x, camera.pixel_y, threshold_pe=5.0, window_ns=5.0,
+        pixel_size=camera.pixel_size, pattern_mode="clique",
+    )
+    trig_conn = CameraTrigger(
+        camera.pixel_x, camera.pixel_y, threshold_pe=5.0, window_ns=5.0,
+        pixel_size=camera.pixel_size, pattern_mode="connected", cfd_fraction=0.4,
+    )
+    assert len(trig_conn.clusters) > len(trig_clique.clusters)
+
+    # Collinear 3-pixel line along y=0 (x = -0.1, 0.0, +0.1): connected, not a triangle
+    line_idx = [
+        int(np.argmin((camera.pixel_x - x0) ** 2 + camera.pixel_y ** 2))
+        for x0 in (-0.1, 0.0, 0.1)
+    ]
+    traces = np.zeros((camera.n_pixels, 16), dtype=np.float32)
+    traces[line_idx, 5] = 8.0
+    assert trig_clique.evaluate_traces_sliding_sum(traces, bin_width_ns=2.0)[0] is False
+    triggered, t0 = trig_conn.evaluate_traces_sliding_sum(traces, bin_width_ns=2.0)
+    assert triggered is True
+    assert np.isfinite(t0)

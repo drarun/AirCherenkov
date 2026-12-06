@@ -80,12 +80,21 @@ class FADCConfig:
     pedestal_std: float = 0.5
     saturation_limit: float = 250.0
     low_gain_factor: float = 10.0
+    ac_coupled: bool = False
+    spe_sigma: float = 0.0
+    l3_pointing_sync: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.n_time_bins, bool) or not isinstance(self.n_time_bins, Integral):
             raise TypeError("n_time_bins must be an integer")
         if self.n_time_bins <= 0:
             raise ValueError("n_time_bins must be greater than zero")
+        for flag_name, flag_val in (
+            ("ac_coupled", self.ac_coupled),
+            ("l3_pointing_sync", self.l3_pointing_sync),
+        ):
+            if not isinstance(flag_val, bool):
+                raise TypeError(f"{flag_name} must be a bool")
 
         positive = {
             "bin_width_ns": self.bin_width_ns,
@@ -95,6 +104,7 @@ class FADCConfig:
         nonnegative = {
             "nsb_rate": self.nsb_rate,
             "pedestal_std": self.pedestal_std,
+            "spe_sigma": self.spe_sigma,
         }
         for name, value in {**positive, **nonnegative}.items():
             if isinstance(value, bool) or not isinstance(value, Real):
@@ -132,6 +142,9 @@ class FADCConfig:
             "pedestal_std": float(self.pedestal_std),
             "saturation_limit": float(self.saturation_limit),
             "low_gain_factor": float(self.low_gain_factor),
+            "ac_coupled": bool(self.ac_coupled),
+            "spe_sigma": float(self.spe_sigma),
+            "l3_pointing_sync": bool(self.l3_pointing_sync),
         }
 
 

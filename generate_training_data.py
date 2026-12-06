@@ -1,6 +1,7 @@
 import os
 import sys
 import glob
+import math
 import time
 import torch
 import json
@@ -42,6 +43,23 @@ def _sample_power_law(e_min: float, e_max: float, spectral_index: float) -> floa
     return float((u * e_max ** (1.0 - alpha) + (1.0 - u) * e_min ** (1.0 - alpha)) ** (1.0 / (1.0 - alpha)))
 
 
+def _offset_sky_direction(
+    zen_rad: float, azi_rad: float, theta_offset: float, phi_offset: float
+) -> tuple[float, float]:
+    """Exact SO(3) spherical offset around (zen_rad, azi_rad) without a zen=0 singularity."""
+    sz, cz = math.sin(zen_rad), math.cos(zen_rad)
+    sa, ca = math.sin(azi_rad), math.cos(azi_rad)
+    u0_x, u0_y, u0_z = sz * ca, sz * sa, cz
+    e1_x, e1_y, e1_z = -sa, ca, 0.0
+    e2_x, e2_y, e2_z = cz * ca, cz * sa, -sz
+    ct, st = math.cos(theta_offset), math.sin(theta_offset)
+    cp, sp = math.cos(phi_offset), math.sin(phi_offset)
+    ux = ct * u0_x + st * (cp * e2_x + sp * e1_x)
+    uy = ct * u0_y + st * (cp * e2_y + sp * e1_y)
+    uz = max(-1.0, min(1.0, ct * u0_z + st * (cp * e2_z + sp * e1_z)))
+    return float(math.acos(uz)), float(math.atan2(uy, ux))
+
+
 def generate_training_data(
     num_gammas=10000,
     num_hadrons=10000,
@@ -52,7 +70,7 @@ def generate_training_data(
     azimuth_deg=0.0,
     diffuse_fov=2.5,
     wobble_offset=0.5,
-    wobble_mode='cardinal',
+    wobble_mode='ring',
     e_min=100.0,
     e_max=30000.0,
     spectral_index=2.0,
@@ -196,6 +214,7 @@ def generate_training_data(
                 "wobble_offset": wobble_offset,
                 "wobble_mode": wobble_mode,
                 "diffuse_fov": diffuse_fov,
+                "ac_coupled": True,
             },
         }
         update_sim_manifest(output_dir, session_entry, schema_version=SIM_SCHEMA_VERSION)
@@ -210,17 +229,26 @@ def generate_training_data(
         print(f"Hadron energy range: {hadron_e_min:.0f} - {hadron_e_max:.0f} GeV, spectral index: E^-{hadron_spectral_index:.1f}")
     print(f"Impact radius: {impact_radius:.0f} m")
 
-    array = TelescopeArray.veritas_array()
+    from sim.fadc import FADCConfig
+    v3_fadc = FADCConfig(
+        nsb_rate=3.8,
+        ac_coupled=True,
+        spe_sigma=0.4,
+        l3_pointing_sync=True,
+    )
+    array = TelescopeArray.veritas_array(fadc_config=v3_fadc)
     arr_cx = float(np.mean([t.x_tel for t in array.telescopes]))
     arr_cy = float(np.mean([t.y_tel for t in array.telescopes]))
     cam = array.telescopes[0].camera
     cam_trigger = CameraTrigger(
         cam.pixel_x,
         cam.pixel_y,
-        threshold_pe=8.0,
+        threshold_pe=5.5,
         window_ns=5.0,
         min_pixels=3,
         pixel_size=cam.pixel_size,
+        pattern_mode="connected",
+        cfd_fraction=0.4,
     )
 
     current_chunk = []
@@ -267,16 +295,14 @@ def generate_training_data(
                         else:
                             w_label = 'ring'
                             phi_offset = np.random.rand() * 2.0 * np.pi
-                        evt_zen = zen_rad + theta_offset * np.cos(phi_offset)
-                        evt_azi = azi_rad + theta_offset * np.sin(phi_offset) / sin_zen
+                        evt_zen, evt_azi = _offset_sky_direction(zen_rad, azi_rad, theta_offset, phi_offset)
                     elif diffuse_fov > 0:
                         w_label = 'diffuse'
                         fov_rad = np.radians(diffuse_fov)
                         cos_theta = 1.0 - np.random.rand() * (1.0 - np.cos(fov_rad))
                         theta_offset = np.arccos(cos_theta)
                         phi_offset = np.random.rand() * 2.0 * np.pi
-                        evt_zen = zen_rad + theta_offset * np.cos(phi_offset)
-                        evt_azi = azi_rad + theta_offset * np.sin(phi_offset) / sin_zen
+                        evt_zen, evt_azi = _offset_sky_direction(zen_rad, azi_rad, theta_offset, phi_offset)
                     else:
                         w_label = 'on_axis'
                         evt_zen = zen_rad
@@ -291,8 +317,7 @@ def generate_training_data(
                         cos_theta = 1.0 - np.random.rand() * (1.0 - np.cos(fov_rad))
                         theta_offset = np.arccos(cos_theta)
                         phi_offset = np.random.rand() * 2.0 * np.pi
-                        evt_zen = zen_rad + theta_offset * np.cos(phi_offset)
-                        evt_azi = azi_rad + theta_offset * np.sin(phi_offset) / sin_zen
+                        evt_zen, evt_azi = _offset_sky_direction(zen_rad, azi_rad, theta_offset, phi_offset)
                     elif wobble_offset > 0:
                         theta_offset = np.radians(wobble_offset)
                         if wobble_mode == 'cardinal':
@@ -300,8 +325,7 @@ def generate_training_data(
                         else:
                             w_label = 'ring'
                             phi_offset = np.random.rand() * 2.0 * np.pi
-                        evt_zen = zen_rad + theta_offset * np.cos(phi_offset)
-                        evt_azi = azi_rad + theta_offset * np.sin(phi_offset) / sin_zen
+                        evt_zen, evt_azi = _offset_sky_direction(zen_rad, azi_rad, theta_offset, phi_offset)
                     else:
                         w_label = 'on_axis'
                         evt_zen = zen_rad
@@ -330,7 +354,7 @@ def generate_training_data(
                     x_init=x_init_batch, y_init=y_init_batch,
                     px_init=px_batch, py_init=py_batch, pz_init=pz_batch
                 )
-                sim.run(max_generations=60, verbose=False)
+                sim.run(max_generations=400, verbose=False)
 
             passed_trigger_count_in_batch = 0
             for i in range(current_batch_size):
@@ -360,16 +384,18 @@ def generate_training_data(
                     tel.x_tel += ix
                     tel.y_tel += iy
 
-                # Hardware Trigger: At least 2 telescopes with compact 3-pixel adjacent coincidence (> 8 PE within 5 ns)
+                # Hardware Trigger: At least 2 telescopes with connected 3-pixel coincidence (> 5.5 PE within 5 ns)
                 passed, trigger_count = evaluate_array_trigger(
                     img_outputs,
                     cam,
-                    threshold_pe=8.0,
+                    threshold_pe=5.5,
                     min_pixels=3,
                     min_telescopes=2,
                     bin_width_ns=array.telescopes[0].fadc_config.bin_width_ns,
                     low_gain_factor=array.telescopes[0].fadc_config.low_gain_factor,
                     camera_trigger=cam_trigger,
+                    pattern_mode="connected",
+                    cfd_fraction=0.4,
                 )
 
                 if passed:
@@ -403,6 +429,7 @@ def generate_training_data(
                         'sim_git_commit': git_commit,
                         'sim_created_utc': utc_now_iso(),
                         'array_preset': 'VERITAS',
+                        'ac_coupled': True,
                     })
 
             events_remaining = gammas_needed + hadrons_needed
@@ -420,7 +447,7 @@ def generate_training_data(
                 torch.save(current_chunk, out_filename)
                 session_chunk_history.append({
                     "chunk_idx": chunk_idx,
-                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "timestamp_utc": utc_now_iso(),
                     "gammas_saved": chunk_gammas_saved,
                     "hadrons_saved": chunk_hadrons_saved,
                 })
@@ -443,7 +470,7 @@ def generate_training_data(
                     torch.save(current_chunk, out_filename)
                     session_chunk_history.append({
                         "chunk_idx": chunk_idx,
-                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "timestamp_utc": utc_now_iso(),
                         "gammas_saved": chunk_gammas_saved,
                         "hadrons_saved": chunk_hadrons_saved,
                     })
@@ -472,7 +499,7 @@ def generate_training_data(
             torch.save(current_chunk, out_filename)
             session_chunk_history.append({
                 "chunk_idx": chunk_idx,
-                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "timestamp_utc": utc_now_iso(),
                 "gammas_saved": chunk_gammas_saved,
                 "hadrons_saved": chunk_hadrons_saved,
             })
@@ -496,7 +523,7 @@ if __name__ == '__main__':
     parser.add_argument('--azimuth_deg', type=float, default=0.0, help='Azimuth angle in degrees (0=N, 90=E, 180=S)')
     parser.add_argument('--diffuse_fov', type=float, default=2.5, help='Isotropic FOV radius (degrees) for diffuse hadrons')
     parser.add_argument('--wobble_offset', type=float, default=0.5, help='Wobble offset in degrees for point-source gammas')
-    parser.add_argument('--wobble_mode', type=str, default='cardinal', choices=['cardinal', 'continuous'],
+    parser.add_argument('--wobble_mode', type=str, default='continuous', choices=['cardinal', 'continuous'],
                         help='Wobble sampling mode: cardinal (random N/S/E/W) or continuous ring')
     parser.add_argument('--e_min', type=float, default=100.0, help='Min gamma energy in GeV')
     parser.add_argument('--e_max', type=float, default=30000.0, help='Max gamma energy in GeV')

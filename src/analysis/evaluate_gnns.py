@@ -15,11 +15,16 @@ from torch_geometric.loader import DataLoader
 def evaluate():
     import sys
     model_path = 'data/spatiotemporal_gnn_v6.pt'
+    data_root = 'data/corsika_crab_30deg' if os.path.isdir('data/corsika_crab_30deg') else 'data/train_large'
     force_recompute = '--force' in sys.argv
     if '--model' in sys.argv:
         m_idx = sys.argv.index('--model')
         if m_idx + 1 < len(sys.argv):
             model_path = sys.argv[m_idx + 1]
+    if '--root' in sys.argv:
+        r_idx = sys.argv.index('--root')
+        if r_idx + 1 < len(sys.argv):
+            data_root = sys.argv[r_idx + 1]
 
     model_tag = os.path.splitext(os.path.basename(model_path))[0]
     cache_path = f'data/eval_predictions_{model_tag}.npz'
@@ -32,8 +37,16 @@ def evaluate():
         true_c = data['true_c']
         pred_c = data['pred_c']
     else:
-        print(f"Running GNN inference on train_large dataset with model: {model_path}...")
-        dataset = CherenkovDataset(root='data/train_large')
+        import json
+        from torch.utils.data import Subset
+        print(f"Running GNN inference on {data_root} with model: {model_path}...")
+        dataset = CherenkovDataset(root=data_root)
+        split_manifest = os.path.join(data_root, 'split_manifest.json')
+        if os.path.isfile(split_manifest):
+            with open(split_manifest, 'r', encoding='utf-8') as fh:
+                test_indices = json.load(fh).get('test_indices', [])
+            if test_indices:
+                dataset = Subset(dataset, test_indices)
         loader = DataLoader(dataset, batch_size=64, shuffle=False, pin_memory=torch.cuda.is_available())
         
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -65,7 +78,13 @@ def evaluate():
         os.makedirs('data', exist_ok=True)
         np.savez(cache_path, true_e=true_e, pred_e=pred_e, true_c=true_c, pred_c=pred_c)
         print(f"Saved predictions to cache: {cache_path}")
-    
+
+    cal_path = os.path.splitext(model_path)[0] + '_calibrator.pt'
+    if os.path.isfile(cal_path):
+        cal = torch.load(cal_path, map_location='cpu', weights_only=False)
+        if getattr(cal, 'is_fitted', False):
+            pred_e = np.asarray(cal.predict(pred_e), dtype=np.float64)
+
     # Filter to gamma-only events for energy analysis
     gamma_mask = (true_c == 1.0)
     te = true_e[gamma_mask]  # log10(E_true / GeV)

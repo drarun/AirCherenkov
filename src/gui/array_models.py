@@ -49,6 +49,7 @@ class DetectorArrayModel:
                     quantum_efficiency=float(spec.get("quantum_efficiency", 0.20)),
                     optical_psf_deg=float(spec.get("optical_psf_deg", 0.0)),
                     optical_time_spread_ns=float(spec.get("optical_time_spread_ns", 0.0)),
+                    psf_offaxis_slope=float(spec.get("psf_offaxis_slope", 0.0)),
                     n_rings=int(spec.get("n_rings", 12)),
                     pixel_size=float(spec.get("pixel_size", 0.15)),
                     fadc_config=self.fadc_config,
@@ -86,6 +87,7 @@ class DetectorArrayModel:
                     "quantum_efficiency": float(spec["quantum_efficiency"]),
                     "optical_psf_deg": float(spec.get("optical_psf_deg", 0.0)),
                     "optical_time_spread_ns": float(spec.get("optical_time_spread_ns", 0.0)),
+                    "psf_offaxis_slope": float(spec.get("psf_offaxis_slope", 0.0)),
                     "n_rings": int(spec["n_rings"]),
                     "pixel_size": float(spec["pixel_size"]),
                 }
@@ -118,6 +120,7 @@ class DetectorArrayModel:
                     "quantum_efficiency": float(t.get("quantum_efficiency", 0.20)),
                     "optical_psf_deg": float(t.get("optical_psf_deg", 0.0)),
                     "optical_time_spread_ns": float(t.get("optical_time_spread_ns", 0.0)),
+                    "psf_offaxis_slope": float(t.get("psf_offaxis_slope", 0.0)),
                     "n_rings": int(t.get("n_rings", 12)),
                     "pixel_size": float(t.get("pixel_size", 0.15)),
                 }
@@ -153,15 +156,25 @@ def get_preset_model(name: str) -> DetectorArrayModel:
                 "quantum_efficiency": float(tel.quantum_efficiency),
                 "optical_psf_deg": float(tel.optical_psf_deg),
                 "optical_time_spread_ns": float(tel.optical_time_spread_ns),
+                "psf_offaxis_slope": float(tel.psf_offaxis_slope),
                 "n_rings": int(tel.camera.n_rings),
                 "pixel_size": float(tel.camera.pixel_size),
             }
         )
     fadc_cfg = array.telescopes[0].fadc_config if array.telescopes else FADCConfig()
+    trig_pe = 8.0
+    if canonical == "VERITAS":
+        fadc_cfg = FADCConfig(
+            nsb_rate=3.8,
+            ac_coupled=True,
+            spe_sigma=0.4,
+            l3_pointing_sync=True,
+        )
+        trig_pe = 5.5
     return DetectorArrayModel(
         preset_name=canonical,
         observatory_altitude_m=PRESET_ALTITUDES_M[canonical],
-        trigger_threshold_pe=8.0,
+        trigger_threshold_pe=trig_pe,
         trigger_min_pixels=3,
         trigger_min_telescopes=min(2, len(specs)) if specs else 2,
         fadc_config=fadc_cfg,
@@ -193,6 +206,7 @@ def extract_stereo_features_any_array(
     z_obs: float = 1275.0,
     gain_flags: Optional[np.ndarray] = None,
     include_extended: bool = True,
+    ac_coupled: bool = False,
 ) -> np.ndarray:
     """Extract the 65/85-dim stereo vector for arrays of any multiplicity.
 
@@ -225,4 +239,5 @@ def extract_stereo_features_any_array(
         z_obs=z_obs,
         gain_flags=selected_gains,
         include_extended=include_extended,
+        ac_coupled=ac_coupled,
     )

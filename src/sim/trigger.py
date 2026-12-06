@@ -7,7 +7,8 @@ from sim.fadc import restore_low_gain_traces
 
 class CameraTrigger:
     def __init__(self, pixel_x, pixel_y, threshold_pe=5.0, window_ns=5.0,
-                 min_pixels=3, pixel_size=None):
+                 min_pixels=3, pixel_size=None,
+                 pattern_mode: str = "clique", cfd_fraction: float = 0.0):
         """
         Simulates a local coincidence Camera Level Trigger (CLT).
         
@@ -41,9 +42,15 @@ class CameraTrigger:
             raise ValueError("threshold_pe must be finite and non-negative")
         if not np.isfinite(window_ns) or window_ns < 0:
             raise ValueError("window_ns must be finite and non-negative")
+        if pattern_mode not in ("clique", "connected"):
+            raise ValueError(f"pattern_mode must be 'clique' or 'connected', got {pattern_mode!r}")
+        if not np.isfinite(cfd_fraction) or not (0.0 <= float(cfd_fraction) < 1.0):
+            raise ValueError("cfd_fraction must lie in [0, 1)")
         self.threshold = float(threshold_pe)
         self.window = float(window_ns)
         self.min_pixels = int(min_pixels)
+        self.pattern_mode = pattern_mode
+        self.cfd_fraction = float(cfd_fraction)
 
         # Infer the nearest-neighbour separation from the actual geometry unless
         # the camera supplies it explicitly. This avoids coupling the trigger to
@@ -81,16 +88,27 @@ class CameraTrigger:
         adj = self.adj_matrix.numpy()
         
         if self.min_pixels == 3:
-            for i in range(n_pixels):
-                # Find all neighbors of i
-                neighbors = np.where(adj[i])[0]
-                for j in neighbors:
-                    if j > i:
-                        # Find common neighbors of i and j
-                        common = np.where(adj[i] & adj[j])[0]
-                        for k in common:
-                            if k > j:
-                                clusters.append([i, j, k])
+            if self.pattern_mode == "clique":
+                for i in range(n_pixels):
+                    neighbors = np.where(adj[i])[0]
+                    for j in neighbors:
+                        if j > i:
+                            common = np.where(adj[i] & adj[j])[0]
+                            for k in common:
+                                if k > j:
+                                    clusters.append([i, j, k])
+            else:
+                # Connected 3-pixel subgraphs (triangles + bent + collinear 3-pixel chains)
+                seen = set()
+                for center in range(n_pixels):
+                    nbrs = np.where(adj[center])[0]
+                    for a_idx in range(len(nbrs)):
+                        for b_idx in range(a_idx + 1, len(nbrs)):
+                            triplet = tuple(sorted((center, int(nbrs[a_idx]), int(nbrs[b_idx]))))
+                            if triplet not in seen:
+                                seen.add(triplet)
+                                clusters.append(list(triplet))
+                clusters.sort()
         return np.array(clusters, dtype=np.int32)
         
     def evaluate(self, image, timing):
@@ -207,10 +225,27 @@ class CameraTrigger:
             traces_f64, integration_bins, axis=1
         ).sum(axis=-1)
         peak_charge = np.max(window_sums, axis=1)
-        over_thresh = window_sums > self.threshold
-        first_cross_bin = np.argmax(over_thresh, axis=1)
-        crossing_time = first_cross_bin.astype(np.float64) * float(bin_width_ns)
-        crossing_time[~np.any(over_thresh, axis=1)] = np.nan
+        if self.cfd_fraction > 0.0:
+            targets = np.maximum(self.threshold, self.cfd_fraction * peak_charge)
+            over_thresh = (peak_charge > self.threshold)[:, None] & (window_sums >= targets[:, None])
+            first_cross_bin = np.argmax(over_thresh, axis=1)
+            crossing_time = first_cross_bin.astype(np.float64)
+            active_pix = peak_charge > self.threshold
+            interp_mask = active_pix & (first_cross_bin > 0)
+            if np.any(interp_mask):
+                p_idx = np.flatnonzero(interp_mask)
+                b_idx = first_cross_bin[interp_mask]
+                prev_v = window_sums[p_idx, b_idx - 1]
+                curr_v = window_sums[p_idx, b_idx]
+                frac = (targets[p_idx] - prev_v) / np.maximum(curr_v - prev_v, 1e-6)
+                crossing_time[p_idx] = (b_idx - 1) + np.clip(frac, 0.0, 1.0)
+            crossing_time = crossing_time * float(bin_width_ns)
+            crossing_time[~active_pix] = np.nan
+        else:
+            over_thresh = window_sums > self.threshold
+            first_cross_bin = np.argmax(over_thresh, axis=1)
+            crossing_time = first_cross_bin.astype(np.float64) * float(bin_width_ns)
+            crossing_time[~np.any(over_thresh, axis=1)] = np.nan
         return self.evaluate(peak_charge, crossing_time)
 
     @staticmethod
@@ -232,6 +267,8 @@ def evaluate_array_trigger(
     integration_bins: int = 3,
     low_gain_factor: float = 10.0,
     camera_trigger: CameraTrigger | None = None,
+    pattern_mode: str = "clique",
+    cfd_fraction: float = 0.0,
 ) -> tuple[bool, int]:
     """Evaluate the stereo array hardware trigger across all telescope outputs.
 
@@ -252,6 +289,8 @@ def evaluate_array_trigger(
                 window_ns=window_ns,
                 min_pixels=3,
                 pixel_size=camera.pixel_size,
+                pattern_mode=pattern_mode,
+                cfd_fraction=cfd_fraction,
             )
 
     trigger_count = 0

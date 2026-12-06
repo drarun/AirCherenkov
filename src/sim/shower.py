@@ -12,9 +12,10 @@ from sim.atmosphere import (
     vertical_grammage,
 )
 from sim.interactions import (
-    BREM_LAMBDA_GCM2,
-    BREM_SOFT_LOSS_PER_X0,
+    BREM_K_MIN_DISCRETE_MAX,
+    BREM_PHOTON_MIN_GEV,
     C_TAU_MUON_M,
+    EM_MAX_STEP_GCM2,
     C_TAU_PION_M,
     LAMBDA_PION_GCM2,
     LAMBDA_PROTON_GCM2,
@@ -22,13 +23,18 @@ from sim.interactions import (
     M_MUON_GEV,
     M_PION_CHARGED_GEV,
     M_PION_ZERO_GEV,
+    MIN_PION_INTERACTION_GEV,
+    MIN_PROTON_INTERACTION_GEV,
     X0_AIR,
     apply_angular_kick,
+    brem_hard_rate_per_x0,
+    brem_soft_loss_per_x0,
     norm_dir,
     orthonormal_basis,
     sample_bremsstrahlung_k,
     sample_hadronic_interaction,
     sample_pair_production_u,
+    sample_pi0_decay_to_gammas,
     sample_pion_decay_to_muon,
 )
 
@@ -90,7 +96,9 @@ class ShowerSimulation:
         z_obs : float or None
             Observation altitude in meters a.s.l. Defaults to ``SITE_ALTITUDES_M[site]``.
         """
-        self.critical_energy = 0.085       # GeV, radiative bremsstrahlung threshold
+        self.critical_energy = 0.085       # GeV, E_c of air (reference only; no radiative shutoff in v3.0)
+        self.brem_photon_min_energy = BREM_PHOTON_MIN_GEV  # GeV, discrete brem photon threshold
+        self.em_max_step_gcm2 = EM_MAX_STEP_GCM2           # g/cm^2, e+- transport step cap
         self.min_electron_energy = 0.020   # GeV, 20 MeV ionization/Cherenkov tracking threshold
         self.min_muon_energy = 1.0         # GeV, muon tracking threshold (sea-level Cherenkov ~4.36 GeV)
         self.photon_yield_factor = 1.0
@@ -204,7 +212,8 @@ class ShowerSimulation:
         p = self.active
         z_obs = self.z_obs
         min_gamma_E = max(0.040, 2.0 * self.min_electron_energy)
-        min_had_E = 0.30
+        min_proton_E = MIN_PROTON_INTERACTION_GEV
+        min_pion_E = MIN_PION_INTERACTION_GEV
         min_pi0_E = 0.135
 
         # Filter dead / below-threshold particles immediately
@@ -214,7 +223,8 @@ class ShowerSimulation:
         alive_mask = (z_in > z_obs) & (
             ((pid_in == 0) & (E_in >= min_gamma_E))
             | (((pid_in == 1) | (pid_in == 2)) & (E_in >= self.min_electron_energy))
-            | (((pid_in == 3) | (pid_in == 4)) & (E_in >= min_had_E))
+            | ((pid_in == 3) & (E_in >= min_proton_E))
+            | ((pid_in == 4) & (E_in >= min_pion_E))
             | ((pid_in == 5) & (E_in >= min_pi0_E))
             | ((pid_in == 6) & (E_in >= self.min_muon_energy))
         )
@@ -237,8 +247,16 @@ class ShowerSimulation:
         # Particle type masks
         mask_gamma = (pid == 0)
         mask_e = (pid == 1) | (pid == 2)
-        mask_e_rad = mask_e & (E >= self.critical_energy)
-        mask_e_ion = mask_e & (E < self.critical_energy)
+        # Energy-dependent fractional threshold for discrete photons above 40 MeV.
+        # No sub-critical shutoff: every electron radiates (discretely when a
+        # >= 40 MeV photon is kinematically allowed, continuously otherwise).
+        k_min_e = torch.clamp(
+            self.brem_photon_min_energy / torch.clamp(E, min=1.0e-6), max=1.0
+        )
+        mask_e_rad = mask_e & (k_min_e < BREM_K_MIN_DISCRETE_MAX)
+        mask_e_ion = mask_e & ~mask_e_rad
+        # True only where the sampled discrete-interaction point lies within the step
+        brem_trial = torch.zeros(N, device=self.device, dtype=torch.bool)
         mask_p = (pid == 3)
         mask_pi_ch = (pid == 4)
         mask_had = mask_p | mask_pi_ch
@@ -257,17 +275,23 @@ class ShowerSimulation:
             )
         if mask_e_rad.any():
             n_er = int(mask_e_rad.sum().item())
-            delta_x[mask_e_rad] = (
-                torch.empty(n_er, device=self.device, dtype=self.dtype).exponential_()
-                * BREM_LAMBDA_GCM2
+            lam_brem = X0_AIR / torch.clamp(
+                brem_hard_rate_per_x0(k_min_e[mask_e_rad]), min=1.0e-9
             )
+            x_int = (
+                torch.empty(n_er, device=self.device, dtype=self.dtype).exponential_()
+                * lam_brem
+            )
+            # Memoryless free path: a step truncated by the cap carries no interaction
+            brem_trial[mask_e_rad] = x_int <= self.em_max_step_gcm2
+            delta_x[mask_e_rad] = torch.clamp(x_int, max=self.em_max_step_gcm2)
         if mask_e_ion.any():
-            # 20--85 MeV ionization-only Cherenkov tail stepped smoothly in <= 15 g/cm^2 slices
+            # <= 40 MeV tail: continuous ionization + radiative loss in capped slices
             rem_e = torch.clamp(
                 (E[mask_e_ion] - self.min_electron_energy) / alpha_ion, min=0.0
             ) + 1.0e-4
             delta_x[mask_e_ion] = torch.minimum(
-                torch.full_like(rem_e, 15.0), rem_e
+                torch.full_like(rem_e, self.em_max_step_gcm2), rem_e
             )
         if mask_p.any():
             n_p = int(mask_p.sum().item())
@@ -295,10 +319,18 @@ class ShowerSimulation:
                 torch.clamp((E[mask_e] - self.min_electron_energy) / alpha_ion, min=0.0)
                 + 1.0e-4
             )
+            capped_by_range = max_ion_x_e < delta_x[mask_e]
             delta_x[mask_e] = torch.minimum(delta_x[mask_e], max_ion_x_e)
+            e_idx_all = mask_e.nonzero(as_tuple=True)[0]
+            brem_trial[e_idx_all[capped_by_range]] = False
         if mask_had.any():
+            min_h_vec = torch.where(
+                pid[mask_had] == 3,
+                torch.full_like(E[mask_had], min_proton_E),
+                torch.full_like(E[mask_had], min_pion_E),
+            )
             max_ion_x_h = (
-                torch.clamp((E[mask_had] - min_had_E) / alpha_ion, min=0.0)
+                torch.clamp((E[mask_had] - min_h_vec) / alpha_ion, min=0.0)
                 + 1.0e-4
             )
             delta_x[mask_had] = torch.minimum(delta_x[mask_had], max_ion_x_h)
@@ -352,7 +384,7 @@ class ShowerSimulation:
 
         # Neutral pion: prompt decay (c*tau ~ 25 nm)
         if mask_pi0.any():
-            dist[mask_pi0] = 1.0
+            dist[mask_pi0] = 0.0
 
         px_eff = px.clone()
         py_eff = py.clone()
@@ -368,29 +400,44 @@ class ShowerSimulation:
                 x_g = x_gcm2[valid_scatter]
                 Ee = E[idx_scatter]
 
-                # theta_0 = (13.6 MeV / p c) * sqrt(x/X0) * (1 + 0.038 * ln(x/X0))
+                # theta_0 = (13.6 MeV / (beta p c)) * sqrt(x/X0) * (1 + 0.038 * ln(x/X0))
+                m_sc = torch.where(
+                    pid[idx_scatter] == 6,
+                    torch.full_like(Ee, M_MUON_GEV),
+                    torch.full_like(Ee, M_ELECTRON_GEV),
+                )
+                Ee_c = torch.clamp(Ee, min=1.0e-6)
+                beta_p = torch.clamp((Ee_c * Ee_c - m_sc * m_sc) / Ee_c, min=1.0e-4)
                 ratio_x0 = torch.clamp(x_g / X0_AIR, min=1.0e-4)
                 theta_rms = (
-                    (0.0136 / Ee)
+                    (0.0136 / beta_p)
                     * torch.sqrt(ratio_x0)
                     * torch.clamp(1.0 + 0.038 * torch.log(ratio_x0), min=0.5)
                 )
                 theta_rms = torch.clamp(theta_rms, min=0.0, max=0.3)
 
-                theta1 = torch.normal(mean=0.0, std=theta_rms)
-                theta2 = torch.normal(mean=0.0, std=theta_rms)
+                # Correlated (displacement-angle, exit-angle) pairs per projected plane
+                # (PDG RPP Sec. 34.3): theta_plane = z2*theta0 and the mean chord angle
+                # psi = theta_plane/2 + z1*theta0/(2*sqrt(3)), giving
+                # Var(psi) = theta0^2/3 and corr(psi, theta_plane) = sqrt(3)/2.
+                z1a = torch.randn_like(theta_rms)
+                z1b = torch.randn_like(theta_rms)
+                theta1 = torch.randn_like(theta_rms) * theta_rms
+                theta2 = torch.randn_like(theta_rms) * theta_rms
+                half_inv_sqrt3 = 0.288675135
+                psi1 = 0.5 * theta1 + half_inv_sqrt3 * theta_rms * z1a
+                psi2 = 0.5 * theta2 + half_inv_sqrt3 * theta_rms * z1b
 
                 v_x = px[idx_scatter]
                 v_y = py[idx_scatter]
                 v_z = pz[idx_scatter]
                 e1_x, e1_y, e1_z, e2_x, e2_y, e2_z = orthonormal_basis(v_x, v_y, v_z)
 
-                # Position advances by 1/sqrt(3) of the angular kick
-                inv_sqrt3 = 0.577350269
+                # Position advances along the correlated mean chord direction
                 p_eff_x, p_eff_y, p_eff_z = norm_dir(
-                    v_x + theta1 * inv_sqrt3 * e1_x + theta2 * inv_sqrt3 * e2_x,
-                    v_y + theta1 * inv_sqrt3 * e1_y + theta2 * inv_sqrt3 * e2_y,
-                    v_z + theta1 * inv_sqrt3 * e1_z + theta2 * inv_sqrt3 * e2_z,
+                    v_x + psi1 * e1_x + psi2 * e2_x,
+                    v_y + psi1 * e1_y + psi2 * e2_y,
+                    v_z + psi1 * e1_z + psi2 * e2_z,
                 )
                 px_eff[idx_scatter] = p_eff_x.to(self.dtype)
                 py_eff[idx_scatter] = p_eff_y.to(self.dtype)
@@ -519,10 +566,12 @@ class ShowerSimulation:
             E[mask_ion_eh] = E[mask_ion_eh] - alpha_ion * delta_x_clipped[mask_ion_eh]
         if mask_mu.any():
             E[mask_mu] = E[mask_mu] - alpha_ion_mu * delta_x_clipped[mask_mu]
-        if mask_e_rad.any():
-            # Continuous soft bremsstrahlung loss ensures exact Bethe-Heitler stopping power 1/X0
-            E[mask_e_rad] = E[mask_e_rad] * torch.exp(
-                -BREM_SOFT_LOSS_PER_X0 * delta_x_clipped[mask_e_rad] / X0_AIR
+        if mask_e.any():
+            # Continuous soft (k < k_min(E)) radiative loss: with the discrete part this
+            # reproduces the full Bethe-Heitler radiative stopping power E/X0 at all E.
+            soft = brem_soft_loss_per_x0(k_min_e[mask_e])
+            E[mask_e] = E[mask_e] * torch.exp(
+                -soft * delta_x_clipped[mask_e] / X0_AIR
             )
 
         # End-of-step interactions and survival (only for particles above z_obs and inside atmosphere)
@@ -582,13 +631,21 @@ class ShowerSimulation:
                 new_particles.append(e2)
 
         # 2. Radiative Electron -> e + gamma (Bethe-Heitler hard bremsstrahlung)
-        mask_b = in_atm & mask_e_rad & (E >= self.critical_energy)
+        mask_b = (
+            in_atm & mask_e_rad & brem_trial & (f_clip >= 1.0)
+            & (E > self.brem_photon_min_energy / BREM_K_MIN_DISCRETE_MAX)
+        )
         if mask_b.any():
             idx_b = mask_b.nonzero(as_tuple=True)[0]
             N_b = idx_b.shape[0]
             E_b = E[idx_b]
 
-            k = sample_bremsstrahlung_k(N_b, device=self.device, dtype=self.dtype)
+            k_min_b = torch.clamp(
+                self.brem_photon_min_energy / E_b, max=BREM_K_MIN_DISCRETE_MAX
+            )
+            k = sample_bremsstrahlung_k(
+                N_b, device=self.device, dtype=self.dtype, k_min=k_min_b
+            )
             g_E = k * E_b
             e_E = (1.0 - k) * E_b
 
@@ -633,12 +690,12 @@ class ShowerSimulation:
                 ], dim=1)
                 new_particles.append(g_out)
 
-        # 3. Sub-critical Electron (20--85 MeV): keep alive via pure ionization tracking
+        # 3. Electrons without a discrete emission this step: keep tracking
         mask_e_sub = (
             in_atm
             & mask_e
             & (E >= self.min_electron_energy)
-            & (E < self.critical_energy)
+            & ~mask_b
         )
         if mask_e_sub.any():
             idx_es = mask_e_sub.nonzero(as_tuple=True)[0]
@@ -676,7 +733,9 @@ class ShowerSimulation:
                 new_particles.append(mu_out[keep_mu])
 
         # 5. Interacting Hadron (leading hadron + secondary pi0/pi+-)
-        mask_h = in_atm & mask_had & (~pi_decays) & (E >= min_had_E)
+        mask_h = in_atm & (~pi_decays) & (
+            ((pid == 3) & (E >= min_proton_E)) | ((pid == 4) & (E >= min_pion_E))
+        )
         if mask_h.any():
             idx_h = mask_h.nonzero(as_tuple=True)[0]
             had_children = sample_hadronic_interaction(
@@ -694,65 +753,33 @@ class ShowerSimulation:
             for child in had_children:
                 c_pid = child[:, 0].to(torch.int32)
                 c_E = child[:, 1]
-                keep_c = ((c_pid == 5) & (c_E >= min_pi0_E)) | (
-                    ((c_pid == 3) | (c_pid == 4)) & (c_E >= min_had_E)
+                keep_c = (
+                    ((c_pid == 5) & (c_E >= min_pi0_E))
+                    | ((c_pid == 3) & (c_E >= min_proton_E))
+                    | ((c_pid == 4) & (c_E >= min_pion_E))
                 )
                 if keep_c.any():
                     new_particles.append(child[keep_c])
 
-        # 6. Pi0 -> 2 gamma (exact kinematic opening angle)
+        # 6. Pi0 -> 2 gamma (isotropic rest-frame two-body decay)
         mask_p0 = in_atm & mask_pi0 & (E >= min_pi0_E)
         if mask_p0.any():
             idx_p0 = mask_p0.nonzero(as_tuple=True)[0]
-            E_p0 = E[idx_p0]
-            e_split = E_p0 * 0.5
-            keep_p0 = e_split >= min_gamma_E
-            if keep_p0.any():
-                idx_p0 = idx_p0[keep_p0]
-                E_p0 = E_p0[keep_p0]
-                e_split = e_split[keep_p0]
-                N_p0 = idx_p0.shape[0]
-
-                theta = torch.clamp(
-                    M_PION_ZERO_GEV / torch.clamp(E_p0, min=0.14), max=0.8
-                )
-                phi = self._get_rand(N_p0) * (2.0 * math.pi)
-                px1, py1, pz1 = apply_angular_kick(
-                    px[idx_p0], py[idx_p0], pz[idx_p0], theta, phi
-                )
-                px2, py2, pz2 = apply_angular_kick(
-                    px[idx_p0], py[idx_p0], pz[idx_p0], theta, phi + math.pi
-                )
-
-                gen_new = gen[idx_p0] + 1.0
-                evt_new = evt[idx_p0]
-                x_p0, y_p0, z_p0 = x_new[idx_p0], y_new[idx_p0], z_new[idx_p0]
-
-                g1 = torch.stack([
-                    torch.zeros_like(e_split),
-                    e_split,
-                    x_p0,
-                    y_p0,
-                    z_p0,
-                    px1,
-                    py1,
-                    pz1,
-                    gen_new,
-                    evt_new,
-                ], dim=1)
-                g2 = torch.stack([
-                    torch.zeros_like(e_split),
-                    e_split,
-                    x_p0,
-                    y_p0,
-                    z_p0,
-                    px2,
-                    py2,
-                    pz2,
-                    gen_new,
-                    evt_new,
-                ], dim=1)
-                new_particles.extend([g1, g2])
+            g1, g2 = sample_pi0_decay_to_gammas(
+                E[idx_p0],
+                x_new[idx_p0],
+                y_new[idx_p0],
+                z_new[idx_p0],
+                px[idx_p0],
+                py[idx_p0],
+                pz[idx_p0],
+                gen[idx_p0],
+                evt[idx_p0],
+            )
+            for g_out in (g1, g2):
+                keep_g0 = g_out[:, 1] >= min_gamma_E
+                if keep_g0.any():
+                    new_particles.append(g_out[keep_g0])
 
         # 7. Surviving Muon: continue transport down to z_obs emitting Cherenkov rings
         mask_mu_surv = in_atm & mask_mu & (~mu_decays) & (E >= self.min_muon_energy)
@@ -790,6 +817,8 @@ class ShowerSimulation:
             'cherenkov_photons_by_event': self.cherenkov_photons_by_event,
             'batch_size': self.batch_size,
             'critical_energy': self.critical_energy,
+            'brem_photon_min_energy': self.brem_photon_min_energy,
+            'em_max_step_gcm2': self.em_max_step_gcm2,
             'min_electron_energy': self.min_electron_energy,
             'min_muon_energy': self.min_muon_energy,
             'z_obs': self.z_obs,
@@ -810,13 +839,15 @@ class ShowerSimulation:
         self.cherenkov_photons_by_event = state['cherenkov_photons_by_event']
         self.batch_size = state['batch_size']
         self.critical_energy = state['critical_energy']
+        self.brem_photon_min_energy = state.get('brem_photon_min_energy', self.brem_photon_min_energy)
+        self.em_max_step_gcm2 = state.get('em_max_step_gcm2', self.em_max_step_gcm2)
         self.min_electron_energy = state.get('min_electron_energy', self.min_electron_energy)
         self.min_muon_energy = state.get('min_muon_energy', self.min_muon_energy)
         self.z_obs = state.get('z_obs', self.z_obs)
         self.primary_energies = state.get('primary_energies', self.primary_energies)
         self.photon_yield_factor = state['photon_yield_factor']
 
-    def run(self, max_generations=60, verbose=True):
+    def run(self, max_generations=400, verbose=True):
         t0 = time.time()
         for gen in range(max_generations):
             if self.active.shape[0] == 0:
@@ -909,4 +940,4 @@ class ShowerSimulation:
 
 if __name__ == "__main__":
     sim = ShowerSimulation(['gamma', 'proton'], energies=[100.0, 500.0])
-    sim.run(max_generations=60)
+    sim.run(max_generations=400)

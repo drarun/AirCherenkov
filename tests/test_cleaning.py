@@ -163,3 +163,22 @@ def test_double_pass_fadc_clean_recovers_time_gradient_and_faint_tail():
     assert dp.time_rms < 0.5
     assert 0.0 <= dp.loss1 <= 1.0
     assert dp.loss2 >= dp.loss1
+
+
+def test_double_pass_fadc_clean_ac_coupled_avoids_double_subtraction():
+    from recon.cleaning import double_pass_fadc_clean
+
+    camera = GraphCamera(
+        pixel_x=[0.0, 0.15, 0.30, 0.45],
+        pixel_y=[0.0, 0.0, 0.0, 0.0],
+        edges=[(0, 1), (1, 2), (2, 3)],
+        pixel_size=0.15,
+    )
+    # Zero-mean AC-coupled baseline with a 10 PE pulse in pixels 0..2
+    traces = np.zeros((4, 16), dtype=np.float32)
+    traces[0:3, 5] = 10.0
+
+    dp_ac = double_pass_fadc_clean(traces, camera, nsb_rate=3.8, ac_coupled=True)
+    dp_dc = double_pass_fadc_clean(traces, camera, nsb_rate=3.8, ac_coupled=False)
+    assert np.sum(dp_ac.charges[dp_ac.mask]) == pytest.approx(30.0, abs=1e-4)
+    assert np.sum(dp_dc.charges[dp_dc.mask]) < 27.0

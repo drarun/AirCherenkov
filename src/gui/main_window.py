@@ -363,10 +363,7 @@ class AirCherenkovMainWindow(QMainWindow):
                 except Exception:
                     pass
 
-        if (
-            os.path.exists("data/eval_predictions_corsika_upgraded.npz")
-            and os.path.exists("data/corsika_crab_30deg/processed/data.pt")
-        ):
+        if os.path.exists("data/eval_predictions_corsika_upgraded.npz"):
             try:
                 self.train_tab.load_pretrained_gnn_benchmark()
             except Exception:

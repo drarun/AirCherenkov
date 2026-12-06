@@ -425,3 +425,131 @@ def test_integrated_refractive_delay_and_optics_validation():
             0.0, 0.0, 0.0, 2.0, 1.0, 1.0,
             optical_time_spread_ns=-0.5, device='cpu',
         )
+
+
+def test_ground_projection_uses_z_obs_and_ray_trace_invariance():
+    z_obs = 1268.0
+    zen_rad = np.radians(30.0)
+    px = float(np.sin(zen_rad))
+    py = 0.0
+    pz = float(-np.cos(zen_rad))
+    z1, z2 = 8100.0, 8000.0
+    x1 = (z1 - z_obs) * (px / pz)
+    x2 = (z2 - z_obs) * (px / pz)
+
+    args = (
+        np.array([x1]), np.array([0.0]), np.array([z1]),
+        np.array([x2]), np.array([0.0]), np.array([z2]),
+        np.array([px]), np.array([py]), np.array([pz]),
+        np.array([50.0]), 0.1,
+    )
+    packets_torch = backend.compute_cherenkov_pool_gpu(
+        *args,
+        z_obs=z_obs,
+        device='cpu',
+        generator=torch.Generator(device='cpu').manual_seed(91),
+    )
+    packets_np = backend._cherenkov_packets_numpy(
+        *args,
+        10_000, None, 1.0,
+        np.random.default_rng(91),
+        z_obs, None,
+    )
+    for packets in (packets_torch, packets_np):
+        assert 'z_ground' in packets
+        assert packets['z_ground'] == pytest.approx(z_obs)
+        assert len(packets['x_ground']) > 0
+        assert abs(float(np.median(packets['x_ground']))) < 15.0
+        assert abs(float(np.median(packets['y_ground']))) < 15.0
+
+    # Ray-tracing invariance between sea-level representation (z_ground=0) and
+    # observatory-plane representation (z_ground=1268.0)
+    camera = Camera(n_rings=2, pixel_size=0.15)
+    z_emit = 5000.0
+    dx_zobs = (z_emit - z_obs) * np.tan(zen_rad)
+    dx_z0 = z_emit * np.tan(zen_rad)
+    x_emit = 0.0 + dx_zobs
+    x_ground_zobs = 0.0
+    x_ground_z0 = x_emit - dx_z0
+
+    packets_z0 = {
+        'x_emit': np.array([x_emit], dtype=np.float32),
+        'y_emit': np.array([0.0], dtype=np.float32),
+        'z_emit': np.array([z_emit], dtype=np.float32),
+        'x_ground': np.array([x_ground_z0], dtype=np.float32),
+        'y_ground': np.array([0.0], dtype=np.float32),
+        'weight': np.array([25.0], dtype=np.float32),
+        'shower_start_altitude': np.array([z_emit], dtype=np.float32),
+    }
+    packets_zobs = {
+        'x_emit': np.array([x_emit], dtype=np.float32),
+        'y_emit': np.array([0.0], dtype=np.float32),
+        'z_emit': np.array([z_emit], dtype=np.float32),
+        'x_ground': np.array([x_ground_zobs], dtype=np.float32),
+        'y_ground': np.array([0.0], dtype=np.float32),
+        'z_ground': np.float32(z_obs),
+        'weight': np.array([25.0], dtype=np.float32),
+        'shower_start_altitude': np.array([z_emit], dtype=np.float32),
+    }
+    common = dict(
+        pointing_zenith=30.0,
+        pointing_azimuth=0.0,
+        n_time_bins=16,
+        nsb_rate=0.0,
+        pedestal_std=0.0,
+        saturation_limit=10_000.0,
+        device='cpu',
+    )
+    trace_z0, _ = backend.ray_trace_gpu(
+        packets_z0, camera.pixel_x, camera.pixel_y, camera.pixel_size,
+        0.0, 0.0, z_obs, 6.0, 1.0, 1.0,
+        generator=torch.Generator(device='cpu').manual_seed(92),
+        **common,
+    )
+    trace_zobs, _ = backend.ray_trace_gpu(
+        packets_zobs, camera.pixel_x, camera.pixel_y, camera.pixel_size,
+        0.0, 0.0, z_obs, 6.0, 1.0, 1.0,
+        generator=torch.Generator(device='cpu').manual_seed(92),
+        **common,
+    )
+    assert float(np.sum(trace_zobs)) > 0.0
+    np.testing.assert_allclose(trace_zobs, trace_z0, rtol=1e-5, atol=1e-5)
+
+    packets_bad = dict(packets_zobs)
+    packets_bad['z_ground'] = np.nan
+    with pytest.raises(ValueError, match="z_ground"):
+        backend.ray_trace_gpu(
+            packets_bad, camera.pixel_x, camera.pixel_y, camera.pixel_size,
+            0.0, 0.0, z_obs, 6.0, 1.0, 1.0,
+            **common,
+        )
+
+
+def test_ac_coupled_convolved_nsb_has_zero_mean_correlation_and_flat_edge_variance():
+    camera = Camera(n_rings=12, pixel_size=0.15)
+    empty_photons = {
+        'x_emit': np.empty(0, dtype=np.float32),
+        'y_emit': np.empty(0, dtype=np.float32),
+        'z_emit': np.empty(0, dtype=np.float32),
+        'x_ground': np.empty(0, dtype=np.float32),
+        'y_ground': np.empty(0, dtype=np.float32),
+        'weight': np.empty(0, dtype=np.float32),
+    }
+    trace, _ = backend.ray_trace_gpu(
+        empty_photons, camera.pixel_x, camera.pixel_y, camera.pixel_size,
+        0.0, 0.0, 1268.0, 6.0, 1.0, 1.0,
+        n_time_bins=16,
+        bin_width_ns=2.0,
+        nsb_rate=3.8,
+        pedestal_std=0.0,
+        ac_coupled=True,
+        spe_sigma=0.4,
+        device='cpu',
+        generator=torch.Generator(device='cpu').manual_seed(108),
+    )
+    assert abs(float(np.mean(trace))) < 0.03
+    lag1_corr = float(np.corrcoef(trace[:, :-1].ravel(), trace[:, 1:].ravel())[0, 1])
+    assert lag1_corr > 0.4
+    edge_var = float(np.mean(np.var(trace[:, [0, 15]], axis=0)))
+    mid_var = float(np.mean(np.var(trace[:, 4:12], axis=0)))
+    assert 0.80 < (edge_var / mid_var) < 1.25

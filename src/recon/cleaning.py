@@ -328,6 +328,7 @@ def double_pass_fadc_clean(
     pic2: float = 1.8,
     bnd2: float = 0.9,
     dist_tolerance: float = 0.22,
+    ac_coupled: bool = False,
 ) -> DoublePassResult:
     """Perform VERITAS-style two-pass FADC trace integration and image cleaning.
 
@@ -353,7 +354,7 @@ def double_pass_fadc_clean(
     n_pixels = trace_arr.shape[0]
 
     if trace_arr.ndim == 1:
-        c_clean = np.maximum(0.0, trace_arr - nsb_rate)
+        c_clean = np.maximum(0.0, trace_arr if ac_coupled else (trace_arr - nsb_rate))
         mask = double_pass_clean(
             camera, c_clean, pic1=pic1, bnd1=bnd1, pic2=pic2, bnd2=bnd2,
             dist_tolerance=dist_tolerance
@@ -373,7 +374,7 @@ def double_pass_fadc_clean(
     n_bins = trace_arr.shape[1]
     w1 = min(max(1, int(window_pass1)), n_bins)
     w2 = min(max(1, int(window_pass2)), n_bins)
-    nsb_per_bin = float(nsb_rate) / float(n_bins)
+    nsb_per_bin = 0.0 if ac_coupled else float(nsb_rate) / float(n_bins)
 
     # Cumulative sum for vectorized O(N_pixels) sliding window integration
     cs = np.pad(np.cumsum(trace_arr, axis=1), ((0, 0), (1, 0)))

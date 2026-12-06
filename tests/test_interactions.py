@@ -17,13 +17,21 @@ from sim.interactions import (
     M_MUON_GEV,
     M_PION_CHARGED_GEV,
     M_PION_ZERO_GEV,
+    M_PROTON_GEV,
+    MIN_PION_INTERACTION_GEV,
+    MIN_PROTON_INTERACTION_GEV,
     X0_AIR,
     apply_angular_kick,
+    brem_hard_rate_per_x0,
+    brem_soft_loss_per_x0,
+    BREM_PHOTON_MIN_GEV,
+    EM_MAX_STEP_GCM2,
     norm_dir,
     orthonormal_basis,
     sample_bremsstrahlung_k,
     sample_hadronic_interaction,
     sample_pair_production_u,
+    sample_pi0_decay_to_gammas,
     sample_pion_decay_to_muon,
 )
 
@@ -56,6 +64,40 @@ def test_physical_constants_and_radiative_stopping_power_identity():
         + (1.0 / 3.0) * (1.0 - k0 ** 3)
     )
     assert hard_stopping_per_x0 + BREM_SOFT_LOSS_PER_X0 == pytest.approx(1.0, abs=1e-12)
+
+
+def test_energy_dependent_brem_threshold_preserves_stopping_power():
+    assert BREM_PHOTON_MIN_GEV == pytest.approx(0.040)
+    assert EM_MAX_STEP_GCM2 == pytest.approx(15.0)
+    E = torch.tensor([0.05, 0.085, 1.0, 100.0, 1.0e4], dtype=torch.float64)
+    k0 = BREM_PHOTON_MIN_GEV / E
+    hard = (
+        (4.0 / 3.0) * (1.0 - k0)
+        - (2.0 / 3.0) * (1.0 - k0 ** 2)
+        + (1.0 / 3.0) * (1.0 - k0 ** 3)
+    )
+    torch.testing.assert_close(hard + brem_soft_loss_per_x0(k0), torch.ones_like(E))
+    # Scalar-path consistency with legacy constants
+    assert brem_hard_rate_per_x0(torch.tensor(BREM_K_MIN, dtype=torch.float64)).item() == pytest.approx(BREM_RATE_PER_X0)
+    assert brem_soft_loss_per_x0(torch.tensor(1.0)).item() == pytest.approx(1.0)
+    assert brem_hard_rate_per_x0(torch.tensor(1.0)).item() == pytest.approx(0.0, abs=1e-7)
+
+
+def test_sample_bremsstrahlung_k_per_particle_threshold():
+    torch.manual_seed(11)
+    E = torch.cat([torch.full((50000,), 0.1), torch.full((50000,), 100.0)]).double()
+    k_min = BREM_PHOTON_MIN_GEV / E
+    k = sample_bremsstrahlung_k(E.numel(), device="cpu", dtype=torch.float64, k_min=k_min)
+    photon_E = k * E
+    assert photon_E.min().item() >= BREM_PHOTON_MIN_GEV - 1e-9
+    # Mean k matches analytic int k p(k) dk / rate for each population
+    for e0, sl in ((0.1, slice(0, 50000)), (100.0, slice(50000, None))):
+        k0 = BREM_PHOTON_MIN_GEV / e0
+        num = (4.0 / 3.0) * (1 - k0) - (2.0 / 3.0) * (1 - k0 ** 2) + (1.0 / 3.0) * (1 - k0 ** 3)
+        rate = brem_hard_rate_per_x0(torch.tensor(k0, dtype=torch.float64)).item()
+        assert k[sl].mean().item() == pytest.approx(num / rate, rel=0.02)
+    with pytest.raises(ValueError):
+        sample_bremsstrahlung_k(3, k_min=torch.tensor([0.1, 1.0, 0.2]))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -231,7 +273,8 @@ def test_sample_hadronic_interaction_conservation_isospin_multiplicity():
     evt_h = torch.arange(n, dtype=torch.float32)
 
     children_list = sample_hadronic_interaction(
-        pid_h, E_h, x_h, y_h, z_h, px_h, py_h, pz_h, gen_h, evt_h
+        pid_h, E_h, x_h, y_h, z_h, px_h, py_h, pz_h, gen_h, evt_h,
+        include_nuclear_recoil=False,
     )
     assert isinstance(children_list, list)
     assert len(children_list) > 1
@@ -241,21 +284,31 @@ def test_sample_hadronic_interaction_conservation_isospin_multiplicity():
     assert lead.shape == (n, 10)
     # Leading particle keeps original PID (proton->3, pi±->4)
     torch.testing.assert_close(lead[:, 0], pid_h)
-    # Leading particle energy fraction (1 - K) in [0.3, 0.7]
-    lead_frac = lead[:, 1] / E_h
-    assert lead_frac.min().item() >= 0.3 - 1e-6
-    assert lead_frac.max().item() <= 0.7 + 1e-6
+    # Leading proton energy never drops below proton rest mass
+    is_proton = (pid_h == 3.0)
+    assert lead[is_proton, 1].min().item() >= M_PROTON_GEV - 1e-6
 
     all_children = torch.cat(children_list, dim=0)
     assert all_children.shape[1] == 10
     assert torch.all(all_children[:, 8] == 3.0)
 
-    # Exact total energy conservation per parent event: E_lead + sum(E_pions) == E_h
+    # Exact total energy conservation when nuclear recoil is disabled
     evt_idx = all_children[:, 9].to(torch.int64)
     total_E_per_parent = torch.zeros(n, dtype=E_h.dtype)
     total_E_per_parent.scatter_add_(0, evt_idx, all_children[:, 1])
     rel_err = torch.abs(total_E_per_parent - E_h) / E_h
     assert rel_err.max().item() < 1e-4
+
+    # Default include_nuclear_recoil=True removes invisible nuclear binding/recoil energy
+    recoil_children = torch.cat(
+        sample_hadronic_interaction(
+            pid_h, E_h, x_h, y_h, z_h, px_h, py_h, pz_h, gen_h, evt_h
+        ),
+        dim=0,
+    )
+    recoil_E = torch.zeros(n, dtype=E_h.dtype)
+    recoil_E.scatter_add_(0, recoil_children[:, 9].to(torch.int64), recoil_children[:, 1])
+    assert (recoil_E / E_h).mean().item() < 0.96
 
     # All direction vectors are unit length
     dir_norms = torch.sqrt(
@@ -270,14 +323,43 @@ def test_sample_hadronic_interaction_conservation_isospin_multiplicity():
     pi0_frac = (sec_pids == 5.0).float().mean().item()
     assert abs(pi0_frac - (1.0 / 3.0)) < 0.03
 
-    # Multiplicity grows with energy: 1000 GeV > 20 GeV
+    # Stochastic multiplicity grows with energy and exceeds legacy 12-pion cap at 1 TeV
     sec_evt_idx = secondaries[:, 9].to(torch.int64)
     counts_per_parent = torch.bincount(sec_evt_idx, minlength=n).float()
     mult_20 = counts_per_parent[: n // 2].mean().item()
     mult_1000 = counts_per_parent[n // 2 :].mean().item()
-    assert mult_1000 > mult_20
-    assert mult_20 == pytest.approx(8.0)
-    assert mult_1000 == pytest.approx(12.0)
+    assert mult_1000 > 12.0 > mult_20
+    assert counts_per_parent[n // 2 :].std().item() > 1.0
+
+
+def test_sample_pi0_decay_to_gammas_box_spectrum_and_pt_balance():
+    torch.manual_seed(314)
+    n = 40_000
+    E0 = 10.0
+    E_pi0 = torch.full((n,), E0, dtype=torch.float32)
+    z0 = torch.full((n,), 15000.0)
+    zeros = torch.zeros(n)
+    pz = torch.full((n,), -1.0)
+    gen = torch.full((n,), 2.0)
+    evt = torch.arange(n, dtype=torch.float32)
+
+    g1, g2 = sample_pi0_decay_to_gammas(E_pi0, zeros, zeros, z0, zeros, zeros, pz, gen, evt)
+    assert g1.shape == (n, 10)
+    assert g2.shape == (n, 10)
+    assert torch.all(g1[:, 0] == 0.0)
+    assert torch.all(g2[:, 0] == 0.0)
+    torch.testing.assert_close(g1[:, 1] + g2[:, 1], E_pi0, rtol=1e-5, atol=1e-5)
+
+    beta = math.sqrt(1.0 - (M_PION_ZERO_GEV / E0) ** 2)
+    assert g1[:, 1].mean().item() == pytest.approx(0.5 * E0, rel=0.01)
+    # Uniform box distribution on [0.5*E*(1-beta), 0.5*E*(1+beta)] has std = (E*beta)/sqrt(12)
+    expected_std = (E0 * beta) / math.sqrt(12.0)
+    assert g1[:, 1].std().item() == pytest.approx(expected_std, rel=0.03)
+    # Transverse momenta cancel: E1*px1 + E2*px2 ~= 0
+    net_px = g1[:, 1] * g1[:, 5] + g2[:, 1] * g2[:, 5]
+    net_py = g1[:, 1] * g1[:, 6] + g2[:, 1] * g2[:, 6]
+    assert net_px.abs().max().item() < 1e-4
+    assert net_py.abs().max().item() < 1e-4
 
 
 def test_sample_pion_decay_to_muon_kinematics():

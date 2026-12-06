@@ -99,3 +99,26 @@ def test_stereo_energy_regressor_smoke():
     preds = reg.predict(X)
     assert preds.shape == (30,)
     assert np.all(np.isfinite(preds))
+
+
+def test_energy_calibrator_prior_independence():
+    rng = np.random.default_rng(123)
+
+    def _sample_pl(n: int, alpha_spec: float, lo_e: float, hi_e: float) -> np.ndarray:
+        a = 1.0 - alpha_spec
+        u = rng.uniform(0.0, 1.0, n)
+        return np.log10((lo_e ** a + u * (hi_e ** a - lo_e ** a)) ** (1.0 / a))
+
+    # Calibration split on hard E^-1.8 spectrum
+    true_cal = _sample_pl(2500, 1.8, 20.0, 20000.0)
+    pred_cal = 2.0 + 0.72 * (true_cal - 2.0) + rng.normal(0.0, 0.12, 2500)
+    cal = EnergyCalibrator(method="pchip", min_samples_per_bin=25, debias_endpoints=True)
+    cal.fit(pred_cal, true_cal)
+
+    # Test split on softer E^-2.7 spectrum with identical detector response
+    true_test = _sample_pl(3000, 2.7, 20.0, 20000.0)
+    pred_test = 2.0 + 0.72 * (true_test - 2.0) + rng.normal(0.0, 0.12, 3000)
+    reco_test = cal.predict(pred_test)
+
+    mid = (true_test >= 1.8) & (true_test <= 3.8)
+    assert abs(float(np.median(reco_test[mid] - true_test[mid]))) < 0.04

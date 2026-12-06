@@ -368,6 +368,7 @@ def _normalize_event_dict(raw_ev: Dict[str, Any], default_zenith: float = 30.0, 
         "sim_git_commit": clean_str(raw_ev.get("sim_git_commit", meta.get("sim_git_commit"))),
         "sim_created_utc": clean_str(raw_ev.get("sim_created_utc", meta.get("sim_created_utc"))),
         "array_preset": clean_str(raw_ev.get("array_preset", meta.get("array_preset"))),
+        "ac_coupled": bool(raw_ev.get("ac_coupled", meta.get("ac_coupled", False))),
     }
 
 

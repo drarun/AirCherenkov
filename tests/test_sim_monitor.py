@@ -196,3 +196,15 @@ def test_cherenkov_dataset_parallel_and_per_chunk_cache(tmp_path):
     ds2 = CherenkovDataset(root=str(tmp_path))
     assert len(ds2) == len(ds1)
 
+    # Verify Hillas-frame masking of background coordinates and chunk_id tracking
+    d0 = ds2.get(0)
+    assert d0.x.shape[1] == 37
+    assert hasattr(d0, "chunk_id")
+    assert int(d0.chunk_id.item()) in {0, 1}
+    # Uncleaned zero-signal background pixels outside the 1-ring dilated mask
+    # must have zeroed coordinate features (cols 18:23)
+    x_np = d0.x.numpy()
+    bg_rows = (x_np[:, 25] == 0.0) & (np.sum(x_np[:, :16], axis=1) == 0.0)
+    assert np.sum(bg_rows) > 100
+    assert np.sum(np.all(x_np[bg_rows, 18:23] == 0.0, axis=1)) > 100
+

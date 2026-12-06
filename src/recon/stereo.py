@@ -99,6 +99,7 @@ def reconstruct_event_geometric(
     max_wl_ratio: float = 0.88,
     gain_flags: Optional[np.ndarray] = None,
     max_core_radius_m: float = 1200.0,
+    ac_coupled: bool = False,
 ) -> Optional[StereoReconstructionResult]:
     """Reconstruct shower direction and ground impact core geometrically using SDP intersection.
     
@@ -131,7 +132,7 @@ def reconstruct_event_geometric(
         if gain_flags is not None:
             trace = restore_low_gain_traces(trace, gain_flags[t_idx])
 
-        dp = double_pass_fadc_clean(trace, camera)
+        dp = double_pass_fadc_clean(trace, camera, ac_coupled=ac_coupled)
         c_clean, mask = dp.charges, dp.mask
 
         if np.count_nonzero(mask) < 3:

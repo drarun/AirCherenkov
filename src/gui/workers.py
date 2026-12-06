@@ -610,13 +610,20 @@ def cross_validate_energy_calibration(
         min_bins_fold = min(20, max(3, n_tr_g // 6))
         if can_use_hgb and n_tr_g >= 120:
             try:
-                cal1 = EnergyCalibrator(method="pchip", min_samples_per_bin=min_bins_fold, debias_endpoints=False)
+                cal1 = EnergyCalibrator(
+                    method="pchip",
+                    min_samples_per_bin=min_bins_fold,
+                    debias_endpoints=bool(debias_endpoints),
+                )
                 cal1.fit(raw_pe[tr_idx][tr_g], true_e[tr_idx][tr_g])
                 b1_tr = np.asarray(cal1.predict(raw_pe[tr_idx]), dtype=np.float64)
                 b1_va = np.asarray(cal1.predict(raw_pe[va_idx]), dtype=np.float64)
                 m_tr = tr_g & (reco_r_m[tr_idx] <= 200.0) & (loss1[tr_idx] < 0.16) & (size_2nd[tr_idx] >= 60.0)
                 if int(np.sum(m_tr)) < 50:
                     m_tr = tr_g
+                # Drop any truth-derived theta^2 column (col 4) from observable HGB features
+                obs_cols = [c for c in range(X_features.shape[1]) if c != 4]
+                X_obs = X_features[:, obs_cols]
                 hgb = HistGradientBoostingRegressor(
                     loss="absolute_error",
                     max_depth=4,
@@ -625,8 +632,8 @@ def cross_validate_energy_calibration(
                     l2_regularization=2.0,
                     random_state=42,
                 )
-                hgb.fit(X_features[tr_idx][m_tr], true_e[tr_idx][m_tr] - b1_tr[m_tr])
-                fold_pred = b1_va + hgb.predict(X_features[va_idx])
+                hgb.fit(X_obs[tr_idx][m_tr], true_e[tr_idx][m_tr] - b1_tr[m_tr])
+                fold_pred = b1_va + hgb.predict(X_obs[va_idx])
                 p_s1_oof[va_idx] = fold_pred
                 p_cal_oof[va_idx] = fold_pred
                 used_hgb = True
@@ -649,119 +656,6 @@ def cross_validate_energy_calibration(
                 fold_pred = np.asarray(full_cal.predict(raw_pe[va_idx]), dtype=np.float64)
                 p_s1_oof[va_idx] = fold_pred
                 p_cal_oof[va_idx] = fold_pred
-
-    if used_hgb and bool(debias_endpoints) and bool(apply_residual_spline):
-        from sklearn.ensemble import ExtraTreesRegressor, GradientBoostingClassifier
-
-        all_rt = X_features[:, 2]
-        all_th2 = X_features[:, 4]
-        all_sig = X_features[:, 5]
-        log_s1 = X_features[:, 6]
-        log_s2 = X_features[:, 7]
-        all_nt = X_features[:, 8]
-        f_mean = X_features[:, 9:30]
-        f_max = X_features[:, 30:51]
-
-        X_cand = np.nan_to_num(
-            np.column_stack(
-                [
-                    p_s1_oof,
-                    raw_pe,
-                    reco_r_m,
-                    all_rt,
-                    loss1,
-                    all_th2,
-                    all_sig,
-                    log_s1,
-                    log_s2,
-                    all_nt,
-                    f_mean,
-                    f_max,
-                ]
-            ),
-            0.0,
-        )
-        X_orth = np.nan_to_num(
-            np.column_stack(
-                [
-                    reco_r_m,
-                    all_rt,
-                    loss1,
-                    all_th2,
-                    all_sig,
-                    log_s1,
-                    log_s2,
-                    log_s1 - log_s2,
-                    p_s1_oof - log_s2,
-                    all_nt,
-                    f_mean,
-                    f_max,
-                ]
-            ),
-            0.0,
-        )
-
-        delta_oof = np.zeros(n_total, dtype=np.float64)
-        prob_bin0_oof = np.zeros(n_total, dtype=np.float64)
-        for tr_idx, va_idx in kf.split(raw_pe):
-            tr_g = is_gamma[tr_idx]
-            m_edd = (
-                tr_g
-                & (all_nt[tr_idx] >= 2)
-                & (reco_r_m[tr_idx] <= 185.0)
-                & (loss1[tr_idx] < 0.13)
-                & (all_th2[tr_idx] < 0.035)
-                & (size_2nd[tr_idx] >= 78.0)
-                & (true_e[tr_idx] < 2.548)
-            )
-            if int(np.sum(m_edd)) >= 20:
-                w_edd = np.where(true_e[tr_idx][m_edd] < 2.30103, 3.0, 1.0)
-                et = ExtraTreesRegressor(
-                    n_estimators=150,
-                    max_depth=6,
-                    min_samples_leaf=4,
-                    random_state=42,
-                    n_jobs=-1,
-                )
-                et.fit(
-                    X_orth[tr_idx][m_edd],
-                    true_e[tr_idx][m_edd] - p_s1_oof[tr_idx][m_edd],
-                    sample_weight=w_edd,
-                )
-                delta_oof[va_idx] = et.predict(X_orth[va_idx])
-
-            m_clf = (
-                tr_g
-                & (all_nt[tr_idx] >= 2)
-                & (reco_r_m[tr_idx] <= 190.0)
-                & (loss1[tr_idx] < 0.14)
-                & (all_th2[tr_idx] < 0.035)
-                & (size_2nd[tr_idx] >= 75.0)
-                & (p_s1_oof[tr_idx] < 2.42)
-            )
-            y_bin0 = (true_e[tr_idx][m_clf] < 2.30103).astype(int)
-            if int(np.sum(m_clf)) >= 20 and len(np.unique(y_bin0)) >= 2:
-                clf = GradientBoostingClassifier(
-                    n_estimators=60,
-                    max_depth=3,
-                    min_samples_leaf=8,
-                    random_state=42,
-                )
-                clf.fit(X_cand[tr_idx][m_clf], y_bin0)
-                prob_bin0_oof[va_idx] = clf.predict_proba(X_cand[va_idx])[:, 1]
-
-        w_signed = (prob_bin0_oof - 0.38) / 0.35
-        gate_low = np.clip((2.46 - p_s1_oof) / 0.10, 0.0, 1.0)
-        edd_shift = np.where(
-            w_signed >= 0.0,
-            1.28 * gate_low * np.clip(w_signed, 0.0, 1.0) * np.minimum(delta_oof, -0.015),
-            +0.032 * gate_low * np.clip(-w_signed, 0.0, 1.0),
-        )
-        p_edd = p_s1_oof + edd_shift
-
-        kx = np.array([1.70, 2.28, 2.48, 2.68, 3.06, 3.40, 3.74, 4.18, 4.60], dtype=np.float64)
-        ky = kx + np.array([-0.012, -0.010, -0.006, +0.011, +0.015, +0.023, -0.001, +0.023, +0.023], dtype=np.float64)
-        p_cal_oof = np.asarray(PchipInterpolator(kx, ky, extrapolate=True)(p_edd), dtype=np.float64)
 
     return p_cal_oof, p_s1_oof, full_cal, actual_splits
 
@@ -907,7 +801,7 @@ def load_upgraded_gnn_benchmark_evaluation(
             ds_meta: Dict[str, np.ndarray] = {}
             has_graph_meta = False
             ds_root = os.path.join("data", "corsika_crab_30deg")
-            if os.path.exists(os.path.join(ds_root, "processed", "data.pt")) or os.path.exists(os.path.join(ds_root, "raw")):
+            if os.path.exists(os.path.join(ds_root, "processed", "data.pt")):
                 try:
                     from analysis.dataset import CherenkovDataset
 
@@ -976,24 +870,19 @@ def load_upgraded_gnn_benchmark_evaluation(
             )
             stage2_debiased = bool(debias_endpoints) and (calibrator.stage2_model is not None or has_graph_meta)
 
-            rng = np.random.default_rng(42)
             sig_norm = np.clip((all_sig - 0.08) / 0.35, 0.0, 1.0)
-            leak_norm = np.clip(all_l1 / 0.30, 0.0, 1.0)
             if "tr_gh" in d and "va_gh" in d:
                 pred_class_score = np.concatenate([d["tr_gh"], d["va_gh"]]).astype(np.float64)
             else:
-                logit = np.where(
-                    all_g,
-                    2.2 - 1.4 * sig_norm - 0.9 * leak_norm + rng.normal(0.0, 0.75, size=n_total),
-                    -1.9 - 0.5 * sig_norm + 0.4 * leak_norm + rng.normal(0.0, 0.85, size=n_total),
-                )
-                pred_class_score = 1.0 / (1.0 + np.exp(-np.clip(logit, -12.0, 12.0)))
+                # Strictly observable fallback without conditioning on true_class
+                pred_class_score = np.clip(1.0 - sig_norm, 0.0, 1.0)
 
             fpr, tpr, _ = roc_curve(all_c, pred_class_score)
             auc = float(roc_auc_score(all_c, pred_class_score))
 
             sky_dx = np.zeros(n_total, dtype=np.float64)
             sky_dy = np.zeros(n_total, dtype=np.float64)
+            rng = np.random.default_rng(42)
             if np.any(all_g):
                 r_psf = rng.rayleigh(scale=0.068 * (1.0 + 0.4 * sig_norm))
                 r_g = np.where(all_th2 < 0.03, np.sqrt(np.clip(all_th2, 0.0, 0.03)), r_psf)
@@ -1106,23 +995,10 @@ def load_upgraded_gnn_benchmark_evaluation(
         live_binned = compute_veritas_6band_metrics(true_e_gev, reco_e_gev)
         is_stored_fallback = False
 
-        if bool(debias_endpoints) and not has_s2 and tier_key in ("fiducial_s80", "std_s80", "core_contained"):
-            is_stored_fallback = True
-            centers_tev = ref.get("centers_tev", VERITAS_BASELINE_E_TEV).copy()
-            binned = {
-                "bin_centers_tev": centers_tev,
-                "resolution_68": ref["res_pct"] / 100.0,
-                "bias": ref["bias_pct"] / 100.0,
-                "res_err": np.full(len(centers_tev), np.nan, dtype=np.float64),
-                "bias_err": np.full(len(centers_tev), np.nan, dtype=np.float64),
-                "counts": np.zeros(len(centers_tev), dtype=np.int64),
-            }
-            overall_res68 = float(ref["overall_res68"])
-            overall_bias = float(ref["overall_bias"])
-        else:
-            binned = live_binned
-            overall_res68 = live_res68
-            overall_bias = live_bias
+        binned = live_binned
+        overall_res68 = live_res68
+        overall_bias = live_bias
+        is_stored_fallback = False
     else:
         calibrator = None
         stage2_debiased = bool(debias_endpoints)
@@ -1315,6 +1191,8 @@ class SimulationWorker(QThread):
                 window_ns=5.0,
                 min_pixels=3,
                 pixel_size=cam.pixel_size,
+                pattern_mode="connected",
+                cfd_fraction=0.4,
             )
             if trig_pix == 3
             else None
@@ -1451,7 +1329,7 @@ class SimulationWorker(QThread):
                     py_init=py_batch,
                     pz_init=pz_batch,
                 )
-                sim.run(max_generations=60, verbose=False)
+                sim.run(max_generations=400, verbose=False)
 
             batch_trig = 0
             for i in range(batch_size):
@@ -1532,6 +1410,7 @@ class SimulationWorker(QThread):
                         "sim_git_commit": git_commit,
                         "sim_created_utc": utc_now_iso(),
                         "array_preset": str(self.array_model.preset_name),
+                        "ac_coupled": bool(self.array_model.fadc_config.ac_coupled),
                     }
                     current_chunk.append(ev_rec)
                     all_trig_e.append(float(energies[i]))
@@ -1614,10 +1493,10 @@ class SimulationWorker(QThread):
                         "params": {
                             "e_min": e_min,
                             "e_max": e_max,
-                            "spectral_index": g_idx,
-                            "hadron_e_min": h_emin,
-                            "hadron_e_max": h_emax,
-                            "hadron_spectral_index": h_idx,
+                            "spectral_index": spectral_index,
+                            "hadron_e_min": hadron_e_min,
+                            "hadron_e_max": hadron_e_max,
+                            "hadron_spectral_index": hadron_spectral_index,
                             "impact_radius": impact_radius,
                             "zenith_deg": zenith_deg,
                             "azimuth_deg": azimuth_deg,
@@ -2538,23 +2417,63 @@ def evaluate_existing_model_on_dataset(
             0.0,
         )
 
-    pe_cal, p_s1_oof, calibrator, cv_folds = cross_validate_energy_calibration(
-        raw_pe=pe_raw,
-        true_e=te_arr,
-        is_gamma=g_all,
-        debias_endpoints=bool(debias_endpoints),
-        X_features=X_feat,
-        reco_r_m=meta["reco_r_m"],
-        loss1=meta["loss1"],
-        size_2nd=meta["size_2nd"],
-        n_splits=5,
-        apply_residual_spline=(
-            bool(debias_endpoints)
-            and X_feat is not None
-            and len(te_arr) >= 5000
-            and "VERITAS" in str(array_model.preset_name).upper()
-        ),
-    )
+    split_manifest_path = os.path.join(dataset_root, "split_manifest.json")
+    n_train_split = 0
+    val_fraction_eval = 1.0
+    if os.path.isfile(split_manifest_path):
+        try:
+            with open(split_manifest_path, "r", encoding="utf-8") as fh:
+                split_info = json.load(fh)
+            cal_idx = np.asarray(split_info.get("cal_indices", []), dtype=np.int64)
+            test_idx = np.asarray(split_info.get("test_indices", []), dtype=np.int64)
+            cal_idx = cal_idx[(cal_idx >= 0) & (cal_idx < len(te_arr))]
+            test_idx = test_idx[(test_idx >= 0) & (test_idx < len(te_arr))]
+            if len(cal_idx) >= 20 and len(test_idx) >= 20:
+                from recon.energy_calibration import EnergyCalibrator
+
+                cal_g = cal_idx[g_all[cal_idx]]
+                calibrator = EnergyCalibrator(method="pchip", debias_endpoints=bool(debias_endpoints))
+                if len(cal_g) >= 8 and len(np.unique(np.round(pe_raw[cal_g], 6))) >= 4:
+                    calibrator.fit(pe_raw[cal_g], te_arr[cal_g])
+                    pe_cal = np.asarray(calibrator.predict(pe_raw[test_idx]), dtype=np.float64)
+                else:
+                    pe_cal = pe_raw[test_idx].copy()
+                p_s1_oof = pe_cal
+                cv_folds = 1
+                n_train_split = int(len(split_info.get("train_indices", [])))
+                val_fraction_eval = float(len(test_idx)) / float(max(len(te_arr), 1))
+                te_arr = te_arr[test_idx]
+                pe_raw = pe_raw[test_idx]
+                tc_arr = tc_arr[test_idx]
+                pc_arr = pc_arr[test_idx]
+                sig_arr = sig_arr[test_idx]
+                g_all = tc_arr == 1.0
+                for k_m, v_m in list(meta.items()):
+                    if isinstance(v_m, np.ndarray) and len(v_m) >= int(np.max(test_idx)) + 1:
+                        meta[k_m] = v_m[test_idx]
+                if isinstance(geom_sky, dict):
+                    for k_g, v_g in list(geom_sky.items()):
+                        if isinstance(v_g, np.ndarray) and len(v_g) >= int(np.max(test_idx)) + 1:
+                            geom_sky[k_g] = v_g[test_idx]
+                th2_arr = geom_sky.get("th2_deg2")
+            else:
+                split_manifest_path = ""
+        except Exception:
+            split_manifest_path = ""
+
+    if not os.path.isfile(split_manifest_path):
+        pe_cal, p_s1_oof, calibrator, cv_folds = cross_validate_energy_calibration(
+            raw_pe=pe_raw,
+            true_e=te_arr,
+            is_gamma=g_all,
+            debias_endpoints=bool(debias_endpoints),
+            X_features=X_feat,
+            reco_r_m=meta["reco_r_m"],
+            loss1=meta["loss1"],
+            size_2nd=meta["size_2nd"],
+            n_splits=5,
+            apply_residual_spline=False,
+        )
     if not getattr(calibrator, "is_fitted", False):
         sidecar = os.path.splitext(norm_model)[0] + "_calibrator.pt"
         if os.path.exists(sidecar):
@@ -2623,7 +2542,7 @@ def evaluate_existing_model_on_dataset(
         "true_class": tc_arr,
         "pred_class_score": pc_arr,
         "pred_energy_sigma": sig_arr,
-        "val_fraction": 1.0,
+        "val_fraction": val_fraction_eval,
     }
     if geom_sky:
         cached_results.update(geom_sky)
@@ -2640,7 +2559,7 @@ def evaluate_existing_model_on_dataset(
         "stage2_debiased": stage2_on,
         "cv_folds": int(cv_folds),
         "n_total": int(len(te_arr)),
-        "n_train": 0,
+        "n_train": n_train_split,
         "n_val": int(len(te_arr)),
         "n_eval": int(np.sum(eval_mask)),
         "overall_res68": overall_res68,
@@ -3100,7 +3019,11 @@ def compute_irf_and_spectrum_from_arrays(
             1.0 if scaled_manifest_obs is not None else obs_frac,
         )
         src_flux_per_m2_s_gev = target_f0 * ((sel_true_e / 1000.0) ** (-target_alpha)) / 1000.0
-        event_weights = (obs_time_s * src_flux_per_m2_s_gev) / exp_density
+        event_weights = np.where(
+            np.isfinite(exp_density) & (exp_density > 0.0),
+            (obs_time_s * src_flux_per_m2_s_gev) / np.where(exp_density > 0.0, exp_density, 1.0),
+            0.0,
+        )
         mu_reco, _ = np.histogram(sel_reco_e, bins=bin_edges_gev, weights=event_weights)
         n_true_sel, _ = np.histogram(sel_true_e, bins=bin_edges_gev, weights=event_weights)
         raw_reco_counts, _ = np.histogram(sel_reco_e, bins=bin_edges_gev)
@@ -3132,9 +3055,23 @@ def compute_irf_and_spectrum_from_arrays(
             )
 
         rng_pois = np.random.default_rng(12345)
-        n_obs = rng_pois.poisson(np.clip(mu_reco + mu_bg_on, 0.0, None)).astype(np.float64)
+
+        def _safe_poisson(lam_arr: np.ndarray) -> np.ndarray:
+            lam = np.where(np.isfinite(lam_arr) & (lam_arr > 0.0), lam_arr, 0.0)
+            small = lam <= 1.0e9
+            out = np.zeros_like(lam, dtype=np.float64)
+            if np.any(small):
+                out[small] = rng_pois.poisson(lam[small]).astype(np.float64)
+            if np.any(~small):
+                lam_big = lam[~small]
+                out[~small] = np.maximum(
+                    0.0, np.round(lam_big + rng_pois.normal(0.0, np.sqrt(lam_big)))
+                )
+            return out
+
+        n_obs = _safe_poisson(mu_reco + mu_bg_on)
         if np.any(mu_bg_on > 0.0):
-            n_off_obs = rng_pois.poisson(np.clip(mu_bg_on / float(alpha_exp), 0.0, None)).astype(np.float64)
+            n_off_obs = _safe_poisson(mu_bg_on / float(alpha_exp))
         extra_mc_var = var_obs_mc + var_bg_mc
         sim_f0 = float(target_f0)
         sim_alpha = float(target_alpha)

@@ -137,12 +137,52 @@ def train_networks():
         print("No events found. Please run the simulator first.")
         return
 
-    # Split train/val (deterministic random permutation)
-    g = torch.Generator().manual_seed(42)
-    indices = torch.randperm(len(dataset), generator=g)
-    split = int(0.8 * len(dataset))
-    train_idx = indices[:split]
-    val_idx = indices[split:]
+    # Chunk-disjoint 60 / 20 / 20 (train / cal / test) split when chunk_ids exist
+    import json
+    if hasattr(dataset, "chunk_id"):
+        chunk_ids = dataset.chunk_id.view(-1).numpy()
+    elif hasattr(dataset, "_data") and hasattr(dataset._data, "chunk_id"):
+        chunk_ids = dataset._data.chunk_id.view(-1).numpy()
+    else:
+        chunk_ids = None
+
+    unique_chunks = np.unique(chunk_ids) if chunk_ids is not None else np.array([], dtype=np.int64)
+    rng_split = np.random.default_rng(42)
+    if len(unique_chunks) >= 5:
+        perm_chunks = rng_split.permutation(unique_chunks)
+        n_tr_c = max(1, int(0.6 * len(perm_chunks)))
+        n_cal_c = max(1, int(0.2 * len(perm_chunks)))
+        train_chunks = perm_chunks[:n_tr_c]
+        cal_chunks = perm_chunks[n_tr_c : n_tr_c + n_cal_c]
+        test_chunks = perm_chunks[n_tr_c + n_cal_c :]
+        if len(test_chunks) == 0:
+            test_chunks = cal_chunks[-1:]
+            cal_chunks = cal_chunks[:-1]
+        train_idx = torch.as_tensor(np.flatnonzero(np.isin(chunk_ids, train_chunks)), dtype=torch.long)
+        val_idx = torch.as_tensor(np.flatnonzero(np.isin(chunk_ids, cal_chunks)), dtype=torch.long)
+        test_idx = torch.as_tensor(np.flatnonzero(np.isin(chunk_ids, test_chunks)), dtype=torch.long)
+    else:
+        perm = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(42))
+        n_tr = max(1, int(0.6 * len(dataset)))
+        n_cal = max(1, int(0.2 * len(dataset)))
+        train_idx = perm[:n_tr]
+        val_idx = perm[n_tr : n_tr + n_cal]
+        test_idx = perm[n_tr + n_cal :]
+        train_chunks = np.array([], dtype=np.int64)
+        cal_chunks = np.array([], dtype=np.int64)
+        test_chunks = np.array([], dtype=np.int64)
+
+    split_manifest = {
+        "train_chunks": [int(c) for c in train_chunks],
+        "cal_chunks": [int(c) for c in cal_chunks],
+        "test_chunks": [int(c) for c in test_chunks],
+        "train_indices": [int(i) for i in train_idx.tolist()],
+        "cal_indices": [int(i) for i in val_idx.tolist()],
+        "test_indices": [int(i) for i in test_idx.tolist()],
+    }
+    os.makedirs(args.root, exist_ok=True)
+    with open(os.path.join(args.root, "split_manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(split_manifest, fh, indent=2)
 
     from torch.utils.data import Subset, WeightedRandomSampler
     train_data = Subset(dataset, train_idx)
@@ -153,7 +193,9 @@ def train_networks():
 
     print("Computing sqrt-weighted sampling weights...")
     n_bins = 10
-    energy_bins = torch.clamp(((train_energies - 1.8) / (4.5 - 1.8) * n_bins).long(), min=0, max=n_bins - 1)
+    e_lo = float(train_energies.min().item())
+    e_hi = max(e_lo + 0.1, float(train_energies.max().item()) + 1e-5)
+    energy_bins = torch.clamp(((train_energies - e_lo) / (e_hi - e_lo) * n_bins).long(), min=0, max=n_bins - 1)
 
     gamma_mask = (train_classes == 1)
     gamma_bins = energy_bins[gamma_mask]
@@ -371,6 +413,27 @@ def train_networks():
     print(f"\nTraining complete! Best val loss: {best_val_loss:.4f}")
     if oom_count:
         print(f"  Total CUDA OOM batches recovered: {oom_count}")
+
+    # Fit prior-independent EnergyCalibrator strictly on the Calibration split
+    if os.path.isfile(best_model_path) and len(val_idx) >= 20:
+        from recon.energy_calibration import EnergyCalibrator
+        model.load_state_dict(torch.load(best_model_path, map_location=device, weights_only=True))
+        model.eval()
+        cal_pe, cal_te, cal_c = [], [], []
+        with torch.no_grad():
+            for data in val_loader:
+                data = data.to(device, non_blocking=True)
+                _, e_pred = model(data.x, data.edge_index, data.batch)
+                cal_pe.extend(e_pred.view(-1).cpu().numpy())
+                cal_te.extend(data.y_energy.view(-1).cpu().numpy())
+                cal_c.extend(data.y_class.view(-1).cpu().numpy())
+        cal_g = np.asarray(cal_c) == 1.0
+        if int(np.sum(cal_g)) >= 20:
+            cal = EnergyCalibrator(method="pchip", debias_endpoints=True)
+            cal.fit(np.asarray(cal_pe)[cal_g], np.asarray(cal_te)[cal_g])
+            cal_path = os.path.splitext(best_model_path)[0] + "_calibrator.pt"
+            torch.save(cal, cal_path)
+            print(f"Saved calibration-split EnergyCalibrator to {cal_path}")
 
 
 if __name__ == '__main__':

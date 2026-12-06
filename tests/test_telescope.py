@@ -418,3 +418,45 @@ def test_telescope_array_fallback_forwards_pointing(monkeypatch):
     assert captured["optical_psf_deg"] == 0.0
     assert captured["optical_time_spread_ns"] == 0.0
     assert float(np.sum(results[0][0][center])) == pytest.approx(15.0, abs=0.01)
+
+
+def test_veritas_offaxis_psf_broadens_spot_with_field_angle():
+    n_packets = 800
+    config = FADCConfig(nsb_rate=0.0, pedestal_std=0.0, saturation_limit=10_000.0)
+    tel = VeritasTelescope(
+        z_tel=1268.0,
+        mirror_reflectivity=1.0,
+        quantum_efficiency=1.0,
+        optical_time_spread_ns=0.0,
+        fadc_config=config,
+        device='cpu',
+    )
+    assert tel.psf_offaxis_slope == pytest.approx(0.045)
+
+    def _spot_rms(off_axis_deg: float) -> float:
+        z_emit = 5000.0
+        dz = z_emit - 1268.0
+        x_emit = dz * np.tan(np.radians(off_axis_deg))
+        packets = {
+            'x_emit': np.full(n_packets, x_emit, dtype=np.float32),
+            'y_emit': np.zeros(n_packets, dtype=np.float32),
+            'z_emit': np.full(n_packets, z_emit, dtype=np.float32),
+            'x_ground': np.zeros(n_packets, dtype=np.float32),
+            'y_ground': np.zeros(n_packets, dtype=np.float32),
+            'z_ground': np.float32(1268.0),
+            'weight': np.ones(n_packets, dtype=np.float32),
+            'shower_start_altitude': np.full(n_packets, z_emit, dtype=np.float32),
+        }
+        trace, _ = tel.ray_trace(
+            packets, generator=torch.Generator(device='cpu').manual_seed(140)
+        )
+        pix_q = np.sum(trace, axis=1)
+        q_tot = float(np.sum(pix_q))
+        cx = float(np.sum(pix_q * tel.camera.pixel_x) / q_tot)
+        cy = float(np.sum(pix_q * tel.camera.pixel_y) / q_tot)
+        r2 = (tel.camera.pixel_x - cx) ** 2 + (tel.camera.pixel_y - cy) ** 2
+        return float(np.sqrt(np.sum(pix_q * r2) / q_tot))
+
+    rms_on = _spot_rms(0.0)
+    rms_off = _spot_rms(1.5)
+    assert rms_off > 1.3 * rms_on

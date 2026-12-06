@@ -184,13 +184,15 @@ def compute_cherenkov_pool_gpu(seg_x1, seg_y1, seg_z1,
 _PHOTON_POSITION_KEYS = ('x_emit', 'y_emit', 'z_emit', 'x_ground', 'y_ground')
 
 
-def _empty_photon_packets(include_event_id=False):
+def _empty_photon_packets(include_event_id=False, z_obs=0.0):
     result = {
         key: np.empty(0, dtype=np.float32)
         for key in (*_PHOTON_POSITION_KEYS, 'weight')
     }
     if include_event_id:
         result['event_id'] = np.empty(0, dtype=np.int32)
+    if float(z_obs) > 0.0:
+        result['z_ground'] = np.float32(z_obs)
     return result
 
 
@@ -301,7 +303,7 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
     include_event_id = seg_event_id is not None
     mass_gev64 = _resolve_seg_mass_torch(seg_mass_gev, n_segments, device)
     if n_segments == 0:
-        return _empty_photon_packets(include_event_id)
+        return _empty_photon_packets(include_event_id, z_obs)
 
     if include_event_id:
         event_ids = torch.as_tensor(
@@ -354,7 +356,7 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
         & (estimated_yield > 0)
     )
     if not bool(torch.any(candidate)):
-        return _empty_photon_packets(include_event_id)
+        return _empty_photon_packets(include_event_id, z_obs)
 
     x1 = x1[candidate]
     y1 = y1[candidate]
@@ -386,6 +388,7 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
     segment_start = 0
     base_packets = 0
     n_valid_segments = packet_counts.numel()
+    z_obs_f32 = float(z_obs)
     z_obs_tensor = torch.tensor(z_obs, dtype=torch.float64, device=device)
     if os.environ.get('AIRCHERENKOV_DEBUG', '0') == '1':
         print(f"[DEBUG] n_valid_segments: {n_valid_segments}, total_packets: {total_packets}, packet_limit: {packet_limit}")
@@ -471,12 +474,12 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
                 + e2 * (sin_theta * torch.sin(phi))[:, None]
             )
 
-            distance_to_ground = -ze / photon_direction[:, 2]
+            distance_to_ground = (z_obs_f32 - ze) / photon_direction[:, 2]
             reaches_ground = (
-                (ze > z_obs)
+                (ze > z_obs_f32)
                 & (photon_direction[:, 2] < 0)
                 & torch.isfinite(distance_to_ground)
-                & (distance_to_ground >= 0)
+                & (distance_to_ground > 0)
                 & (local_sin2_64 > 0)
             )
             x_ground = xe + distance_to_ground * photon_direction[:, 0]
@@ -509,7 +512,7 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
             base_packets = int(cumulative[segment_end - 1].item())
 
     if not packet_chunks:
-        return _empty_photon_packets(include_event_id)
+        return _empty_photon_packets(include_event_id, z_obs)
     packed = np.concatenate(packet_chunks, axis=0).astype(np.float32, copy=False)
     result = {
         key: packed[:, column]
@@ -517,6 +520,8 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
     }
     if include_event_id:
         result['event_id'] = np.concatenate(event_chunks).astype(np.int32, copy=False)
+    if z_obs > 0.0:
+        result['z_ground'] = np.float32(z_obs)
     return result
 
 
@@ -541,7 +546,7 @@ def _cherenkov_packets_numpy(seg_x1, seg_y1, seg_z1,
     include_event_id = seg_event_id is not None
     mass_gev64 = _resolve_seg_mass_numpy(seg_mass_gev, n_segments)
     if n_segments == 0:
-        return _empty_photon_packets(include_event_id)
+        return _empty_photon_packets(include_event_id, z_obs)
     if generator is not None and not isinstance(generator, np.random.Generator):
         raise TypeError("Without PyTorch, generator must be numpy.random.Generator")
     rng = generator if generator is not None else np.random
@@ -566,7 +571,7 @@ def _cherenkov_packets_numpy(seg_x1, seg_y1, seg_z1,
     estimated = ds.astype(np.float64) * sin2_est64 * FRANK_TAMM_300_600_NM * float(photon_yield_factor)
     valid = (ds > 0) & (np.maximum(z1, z2) > z_obs) & (sin2_low64 > 0) & (estimated > 0)
     if not np.any(valid):
-        return _empty_photon_packets(include_event_id)
+        return _empty_photon_packets(include_event_id, z_obs)
 
     x1, y1, z1, x2, y2, z2, px, py, pz, ds, beta_sq64, estimated = [
         value[valid]
@@ -613,11 +618,14 @@ def _cherenkov_packets_numpy(seg_x1, seg_y1, seg_z1,
         + basis1[segment_index] * (sin_theta * np.cos(phi))[:, None]
         + basis2[segment_index] * (sin_theta * np.sin(phi))[:, None]
     )
-    distance = -ze / photon_direction[:, 2]
+    z_obs_f32 = np.float32(z_obs)
+    distance = (z_obs_f32 - ze) / photon_direction[:, 2]
     reaches_ground = (
-        (ze > z_obs) & (photon_direction[:, 2] < 0) & np.isfinite(distance)
-        & (distance >= 0) & (local_sin2_64 > 0)
+        (ze > z_obs_f32) & (photon_direction[:, 2] < 0) & np.isfinite(distance)
+        & (distance > 0) & (local_sin2_64 > 0)
     )
+    if not np.any(reaches_ground):
+        return _empty_photon_packets(include_event_id, z_obs)
     transmission64 = atmospheric_transmission_np(
         ze64, z_obs, -photon_direction[:, 2]
     )
@@ -641,6 +649,8 @@ def _cherenkov_packets_numpy(seg_x1, seg_y1, seg_z1,
     }
     if include_event_id:
         result['event_id'] = events[segment_index][reaches_ground].astype(np.int32, copy=False)
+    if z_obs > 0.0:
+        result['z_ground'] = np.float32(z_obs)
     return result
 
 
@@ -678,9 +688,11 @@ def ray_trace_gpu(cherenkov_photons, pixel_x, pixel_y, pixel_size,
                   mirror_reflectivity, quantum_efficiency, *,
                   pointing_zenith=0.0, pointing_azimuth=0.0,
                   optical_psf_deg=0.0, optical_time_spread_ns=0.0,
+                  psf_offaxis_slope=0.0,
                   n_time_bins=16, bin_width_ns=2.0, nsb_rate=2.0,
                   pedestal_std=0.5, saturation_limit=250.0,
                   low_gain_factor=10.0, shower_start_altitude=20000.0,
+                  ac_coupled=False, spe_sigma=0.0, l3_pointing_sync=False,
                   device='auto', generator=None):
     """Compatibility wrapper for one telescope.
 
@@ -704,6 +716,10 @@ def ray_trace_gpu(cherenkov_photons, pixel_x, pixel_y, pixel_size,
         pointing_azimuth=pointing_azimuth,
         optical_psf_deg=[optical_psf_deg],
         optical_time_spread_ns=[optical_time_spread_ns],
+        psf_offaxis_slope=[psf_offaxis_slope],
+        ac_coupled=ac_coupled,
+        spe_sigma=spe_sigma,
+        l3_pointing_sync=l3_pointing_sync,
         device=device,
         generator=generator,
     )
@@ -715,9 +731,11 @@ def ray_trace_array(cherenkov_photons, pixel_x, pixel_y, pixel_size,
                     mirror_reflectivity, quantum_efficiency, *,
                     pointing_zenith=0.0, pointing_azimuth=0.0,
                     optical_psf_deg=0.0, optical_time_spread_ns=0.0,
+                    psf_offaxis_slope=0.0,
                     n_time_bins=16, bin_width_ns=2.0, nsb_rate=2.0,
                     pedestal_std=0.5, saturation_limit=250.0,
                     low_gain_factor=10.0, shower_start_altitude=20000.0,
+                    ac_coupled=False, spe_sigma=0.0, l3_pointing_sync=False,
                     device='auto', generator=None):
     """Trace a photon pool through several telescopes sharing one camera.
 
@@ -741,6 +759,8 @@ def ray_trace_array(cherenkov_photons, pixel_x, pixel_y, pixel_size,
     _validate_detector_configuration(
         n_time_bins, bin_width_ns, nsb_rate, pedestal_std,
         saturation_limit, low_gain_factor,
+        ac_coupled=ac_coupled, spe_sigma=spe_sigma,
+        l3_pointing_sync=l3_pointing_sync,
     )
     if not np.isfinite(pointing_zenith) or not np.isfinite(pointing_azimuth):
         raise ValueError("pointing_zenith and pointing_azimuth must be finite")
@@ -762,6 +782,7 @@ def ray_trace_array(cherenkov_photons, pixel_x, pixel_y, pixel_size,
         quantum_efficiency=quantum_efficiency,
         optical_psf_deg=optical_psf_deg,
         optical_time_spread_ns=optical_time_spread_ns,
+        psf_offaxis_slope=psf_offaxis_slope,
     )
     _validate_telescope_parameters(telescope_parameters)
 
@@ -774,6 +795,7 @@ def ray_trace_array(cherenkov_photons, pixel_x, pixel_y, pixel_size,
             float(pedestal_std), float(saturation_limit),
             float(low_gain_factor), float(shower_start_altitude),
             float(pointing_zenith), float(pointing_azimuth),
+            bool(ac_coupled), float(spe_sigma), bool(l3_pointing_sync),
             resolved_device, generator,
         )
     return (
@@ -784,15 +806,22 @@ def ray_trace_array(cherenkov_photons, pixel_x, pixel_y, pixel_size,
 
 def _validate_detector_configuration(n_time_bins, bin_width_ns, nsb_rate,
                                      pedestal_std, saturation_limit,
-                                     low_gain_factor):
+                                     low_gain_factor, *,
+                                     ac_coupled=False, spe_sigma=0.0,
+                                     l3_pointing_sync=False):
     if not isinstance(n_time_bins, (int, np.integer)) or n_time_bins <= 0:
         raise ValueError("n_time_bins must be a positive integer")
+    if not isinstance(ac_coupled, bool):
+        raise TypeError("ac_coupled must be a bool")
+    if not isinstance(l3_pointing_sync, bool):
+        raise TypeError("l3_pointing_sync must be a bool")
     for name, value, allow_zero in (
         ('bin_width_ns', bin_width_ns, False),
         ('nsb_rate', nsb_rate, True),
         ('pedestal_std', pedestal_std, True),
         ('saturation_limit', saturation_limit, False),
         ('low_gain_factor', low_gain_factor, False),
+        ('spe_sigma', spe_sigma, True),
     ):
         if not np.isfinite(value) or value < 0 or (not allow_zero and value == 0):
             qualifier = 'non-negative' if allow_zero else 'greater than zero'
@@ -827,7 +856,7 @@ def _validate_telescope_parameters(parameters):
         value = parameters[name]
         if bool(torch.any((value < 0) | (value > 1))):
             raise ValueError(f"{name} values must lie in [0, 1]")
-    for name in ('optical_psf_deg', 'optical_time_spread_ns'):
+    for name in ('optical_psf_deg', 'optical_time_spread_ns', 'psf_offaxis_slope'):
         value = parameters[name]
         if bool(torch.any(value < 0)):
             raise ValueError(f"{name} must be non-negative")
@@ -874,6 +903,7 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
                           nsb_rate, pedestal_std, saturation_limit,
                           low_gain_factor, shower_start_altitude,
                           pointing_zenith, pointing_azimuth,
+                          ac_coupled, spe_sigma, l3_pointing_sync,
                           device, generator):
     """Shared CPU/CUDA geometry, timing, noise, and gain implementation."""
     n_telescopes = telescope['telescope_x'].numel()
@@ -907,6 +937,9 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
         ze = _photon_tensor(cherenkov_photons, 'z_emit', n_packets, device)
         xg = _photon_tensor(cherenkov_photons, 'x_ground', n_packets, device)
         yg = _photon_tensor(cherenkov_photons, 'y_ground', n_packets, device)
+        zg = _photon_tensor(cherenkov_photons, 'z_ground', n_packets, device, default=0.0)
+        if bool(torch.any(~torch.isfinite(zg))):
+            raise ValueError("Photon z_ground must be finite")
         weights = _photon_tensor(
             cherenkov_photons, 'weight', n_packets, device, default=1.0
         )
@@ -949,20 +982,23 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
         pair_limit = _ray_pair_chunk_limit(device)
         packet_chunk_size = max(1, pair_limit // n_telescopes)
         height = np.sqrt(3.0) * 0.5 * pixel_size
-        has_optical_psf = bool(torch.any(telescope['optical_psf_deg'] > 0))
+        has_optical_psf = bool(
+            torch.any(telescope['optical_psf_deg'] > 0)
+            or torch.any(telescope['psf_offaxis_slope'] > 0)
+        )
         has_optical_time_spread = bool(torch.any(telescope['optical_time_spread_ns'] > 0))
 
         for start in range(0, n_packets, packet_chunk_size):
             end = min(start + packet_chunk_size, n_packets)
             c_xe, c_ye, c_ze = xe[start:end], ye[start:end], ze[start:end]
-            c_xg, c_yg = xg[start:end], yg[start:end]
+            c_xg, c_yg, c_zg = xg[start:end], yg[start:end], zg[start:end]
 
             tel_x = telescope['telescope_x'][:, None]
             tel_y = telescope['telescope_y'][:, None]
             tel_z = telescope['telescope_z'][:, None]
             d_vec_x = (c_xg - c_xe)[None, :]
             d_vec_y = (c_yg - c_ye)[None, :]
-            d_vec_z = -c_ze[None, :]
+            d_vec_z = (c_zg - c_ze)[None, :]
             denom = d_vec_x * nx + d_vec_y * ny + d_vec_z * nz
             numer = (
                 (tel_x - c_xe[None, :]) * nx
@@ -1021,7 +1057,11 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
             v_deg = torch.rad2deg(torch.atan2(y_double_prime, z_double_prime))
 
             if has_optical_psf:
-                psf = telescope['optical_psf_deg'][telescope_index]
+                psf0 = telescope['optical_psf_deg'][telescope_index]
+                slope = telescope['psf_offaxis_slope'][telescope_index]
+                psf = torch.sqrt(
+                    psf0.square() + slope.square() * (u_deg.square() + v_deg.square())
+                )
                 u_deg = u_deg + torch.randn(
                     u_deg.shape, dtype=u_deg.dtype, device=device, generator=generator
                 ) * psf
@@ -1112,22 +1152,26 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
             hit_times.append(arrival_time[detected])
             hit_charges.append(charge[detected])
 
+    signal = None
     if hit_telescopes:
         telescope_index = torch.cat(hit_telescopes)
         pixel_index = torch.cat(hit_pixels)
         arrival_time = torch.cat(hit_times)
         charge = torch.cat(hit_charges)
-        # Anchor each telescope's FADC readout window to the 10th percentile of
-        # its charge-weighted arrival-time CDF (2 bins before that anchor) so
-        # stray early photons do not push the main Cherenkov pulse out of the
-        # narrow FADC window.
+        # Anchor FADC readout window to the 10th percentile of the charge-weighted
+        # arrival-time CDF (2 bins before that anchor). When l3_pointing_sync is
+        # enabled on >=2 telescopes, synchronize all telescopes to the median
+        # pointing-plane wavefront reference across bright telescopes (eliminating
+        # oracle Cherenkov centering on 1-PE untriggered telescopes).
         quantile = torch.tensor(0.10, device=device, dtype=charge.dtype)
-        tel_trace_starts = torch.zeros(n_telescopes, device=device, dtype=arrival_time.dtype)
+        tel_anchors = torch.zeros(n_telescopes, device=device, dtype=arrival_time.dtype)
+        tel_q_sum = torch.zeros(n_telescopes, device=device, dtype=charge.dtype)
         for t_idx in range(n_telescopes):
             t_mask = (telescope_index == t_idx)
             if torch.any(t_mask):
                 t_vals = arrival_time[t_mask]
                 w_vals = charge[t_mask]
+                tel_q_sum[t_idx] = w_vals.sum()
                 order = torch.argsort(t_vals)
                 t_sorted = t_vals[order]
                 w_sorted = w_vals[order]
@@ -1136,9 +1180,25 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
                     torch.searchsorted(cdf, quantile),
                     max=t_sorted.numel() - 1,
                 )
-                tel_trace_starts[t_idx] = t_sorted[anchor_idx] - 2.0 * bin_width_ns
-            else:
-                tel_trace_starts[t_idx] = 0.0
+                tel_anchors[t_idx] = t_sorted[anchor_idx]
+
+        if l3_pointing_sync and n_telescopes >= 2:
+            dt_geo = -(
+                telescope['telescope_x'] * nx
+                + telescope['telescope_y'] * ny
+                + telescope['telescope_z'] * nz
+            ) / 0.299792458
+            bright = tel_q_sum >= 4.0
+            if not torch.any(bright):
+                bright = tel_q_sum > 0.0
+            t_ref = torch.median(tel_anchors[bright] - dt_geo[bright])
+            tel_trace_starts = t_ref + dt_geo - 2.0 * bin_width_ns
+        else:
+            tel_trace_starts = torch.where(
+                tel_q_sum > 0.0,
+                tel_anchors - 2.0 * bin_width_ns,
+                torch.zeros_like(tel_anchors),
+            )
 
         trace_start_per_hit = tel_trace_starts[telescope_index]
         time_bin = torch.floor(
@@ -1155,22 +1215,50 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
             weights=charge[in_window],
             minlength=n_telescopes * n_pixels * n_time_bins,
         ).reshape(n_telescopes, n_pixels, n_time_bins)
+
+    if signal is not None or nsb_rate > 0:
         import torch.nn.functional as F
+
         sigma_bins = 1.5 / bin_width_ns
         kernel_size = 5
-        x = torch.arange(-kernel_size//2 + 1, kernel_size//2 + 1, device=device, dtype=torch.float32)
-        kernel = torch.exp(-0.5 * (x / sigma_bins)**2)
-        kernel = kernel / kernel.sum()
-        kernel = kernel.view(1, 1, kernel_size)
-        
-        signal_flat = signal.view(n_telescopes * n_pixels, 1, n_time_bins)
-        signal_smooth = F.conv1d(signal_flat, kernel, padding=kernel_size//2)
-        traces += signal_smooth.view(n_telescopes, n_pixels, n_time_bins)
-
-    if nsb_rate > 0:
-        traces += torch.poisson(
-            torch.full_like(traces, nsb_rate / n_time_bins), generator=generator
+        pad_each = kernel_size // 2
+        pad_total = 2 * pad_each
+        kx = torch.arange(
+            -pad_each, pad_each + 1, device=device, dtype=torch.float32
         )
+        kernel = torch.exp(-0.5 * (kx / sigma_bins) ** 2)
+        kernel = (kernel / kernel.sum()).view(1, 1, kernel_size)
+
+        pe_padded = torch.zeros(
+            (n_telescopes, n_pixels, n_time_bins + pad_total),
+            dtype=torch.float32,
+            device=device,
+        )
+        if signal is not None:
+            pe_padded[:, :, pad_each : pad_each + n_time_bins] += signal
+        if nsb_rate > 0:
+            pe_padded += torch.poisson(
+                torch.full_like(pe_padded, nsb_rate / n_time_bins),
+                generator=generator,
+            )
+        if spe_sigma > 0:
+            pos = pe_padded > 0
+            if bool(torch.any(pos)):
+                inv_var = 1.0 / (spe_sigma * spe_sigma)
+                conc = pe_padded[pos] * inv_var
+                if generator is not None:
+                    pe_padded[pos] = torch._standard_gamma(
+                        conc, generator=generator
+                    ) / inv_var
+                else:
+                    pe_padded[pos] = torch._standard_gamma(conc) / inv_var
+
+        pe_flat = pe_padded.view(n_telescopes * n_pixels, 1, n_time_bins + pad_total)
+        traces += F.conv1d(pe_flat, kernel, padding=0).view(
+            n_telescopes, n_pixels, n_time_bins
+        )
+        if ac_coupled and nsb_rate > 0:
+            traces -= (nsb_rate / n_time_bins)
     if pedestal_std > 0:
         traces += torch.randn(
             traces.shape, dtype=traces.dtype, device=device, generator=generator

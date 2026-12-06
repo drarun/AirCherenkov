@@ -59,6 +59,7 @@ class Telescope:
         *,
         optical_psf_deg: float = 0.0,
         optical_time_spread_ns: float = 0.0,
+        psf_offaxis_slope: float = 0.0,
         fadc_config: Optional[FADCConfig] = None,
         n_time_bins: Optional[int] = None,
         bin_width_ns: Optional[float] = None,
@@ -94,6 +95,9 @@ class Telescope:
         )
         self.optical_time_spread_ns = _finite(
             "optical_time_spread_ns", optical_time_spread_ns, non_negative=True
+        )
+        self.psf_offaxis_slope = _finite(
+            "psf_offaxis_slope", psf_offaxis_slope, non_negative=True
         )
 
         if fadc_config is None:
@@ -190,6 +194,7 @@ class Telescope:
             pointing_azimuth=pointing_azimuth,
             optical_psf_deg=self.optical_psf_deg,
             optical_time_spread_ns=self.optical_time_spread_ns,
+            psf_offaxis_slope=self.psf_offaxis_slope,
             device=resolved_device,
             generator=resolved_generator,
         )
@@ -204,6 +209,7 @@ class VeritasTelescope(Telescope):
         *,
         optical_psf_deg=0.04,
         optical_time_spread_ns=1.2,
+        psf_offaxis_slope=0.045,
         **kwargs,
     ):
         super().__init__(
@@ -216,6 +222,7 @@ class VeritasTelescope(Telescope):
             pixel_size=0.15,
             optical_psf_deg=optical_psf_deg,
             optical_time_spread_ns=optical_time_spread_ns,
+            psf_offaxis_slope=psf_offaxis_slope,
             **kwargs,
         )
 
@@ -229,6 +236,7 @@ class HessTelescope(Telescope):
         *,
         optical_psf_deg=0.035,
         optical_time_spread_ns=1.2,
+        psf_offaxis_slope=0.035,
         **kwargs,
     ):
         super().__init__(
@@ -241,6 +249,7 @@ class HessTelescope(Telescope):
             pixel_size=0.1,
             optical_psf_deg=optical_psf_deg,
             optical_time_spread_ns=optical_time_spread_ns,
+            psf_offaxis_slope=psf_offaxis_slope,
             **kwargs,
         )
 
@@ -256,6 +265,7 @@ class MagicTelescope(Telescope):
         *,
         optical_psf_deg=0.035,
         optical_time_spread_ns=0.0,
+        psf_offaxis_slope=0.025,
         **kwargs,
     ):
         super().__init__(
@@ -270,6 +280,7 @@ class MagicTelescope(Telescope):
             pixel_size=0.1,
             optical_psf_deg=optical_psf_deg,
             optical_time_spread_ns=optical_time_spread_ns,
+            psf_offaxis_slope=psf_offaxis_slope,
             **kwargs,
         )
 
@@ -283,6 +294,7 @@ class CtaLST(Telescope):
         *,
         optical_psf_deg=0.025,
         optical_time_spread_ns=0.0,
+        psf_offaxis_slope=0.025,
         **kwargs,
     ):
         super().__init__(
@@ -295,6 +307,7 @@ class CtaLST(Telescope):
             pixel_size=0.1,
             optical_psf_deg=optical_psf_deg,
             optical_time_spread_ns=optical_time_spread_ns,
+            psf_offaxis_slope=psf_offaxis_slope,
             **kwargs,
         )
 
@@ -308,6 +321,7 @@ class CtaMST(Telescope):
         *,
         optical_psf_deg=0.030,
         optical_time_spread_ns=1.2,
+        psf_offaxis_slope=0.035,
         **kwargs,
     ):
         super().__init__(
@@ -320,6 +334,7 @@ class CtaMST(Telescope):
             pixel_size=0.1,
             optical_psf_deg=optical_psf_deg,
             optical_time_spread_ns=optical_time_spread_ns,
+            psf_offaxis_slope=psf_offaxis_slope,
             **kwargs,
         )
 
@@ -333,6 +348,7 @@ class CtaSST(Telescope):
         *,
         optical_psf_deg=0.050,
         optical_time_spread_ns=0.5,
+        psf_offaxis_slope=0.020,
         **kwargs,
     ):
         super().__init__(
@@ -345,6 +361,7 @@ class CtaSST(Telescope):
             pixel_size=0.1,
             optical_psf_deg=optical_psf_deg,
             optical_time_spread_ns=optical_time_spread_ns,
+            psf_offaxis_slope=psf_offaxis_slope,
             **kwargs,
         )
 
@@ -425,6 +442,7 @@ class TelescopeArray:
                     "quantum_efficiency": float(tel.quantum_efficiency),
                     "optical_psf_deg": float(tel.optical_psf_deg),
                     "optical_time_spread_ns": float(tel.optical_time_spread_ns),
+                    "psf_offaxis_slope": float(tel.psf_offaxis_slope),
                     "n_rings": int(tel.camera.n_rings),
                     "pixel_size": float(tel.camera.pixel_size),
                     "shower_start_altitude": float(tel.shower_start_altitude),
@@ -453,6 +471,7 @@ class TelescopeArray:
                     quantum_efficiency=float(spec.get("quantum_efficiency", 0.20)),
                     optical_psf_deg=float(spec.get("optical_psf_deg", 0.0)),
                     optical_time_spread_ns=float(spec.get("optical_time_spread_ns", 0.0)),
+                    psf_offaxis_slope=float(spec.get("psf_offaxis_slope", 0.0)),
                     n_rings=int(spec.get("n_rings", 12)),
                     pixel_size=float(spec.get("pixel_size", 0.15)),
                     shower_start_altitude=float(spec.get("shower_start_altitude", 20000.0)),
@@ -557,6 +576,9 @@ class TelescopeArray:
                 ),
                 optical_time_spread_ns=np.asarray(
                     [tel.optical_time_spread_ns for tel in telescopes], dtype=np.float64
+                ),
+                psf_offaxis_slope=np.asarray(
+                    [tel.psf_offaxis_slope for tel in telescopes], dtype=np.float64
                 ),
                 device=tel_device,
                 generator=tel_generator,

@@ -92,29 +92,47 @@ class EnergyCalibrator:
 
             self.pchip_model = PchipInterpolator(clean_p, clean_t, extrapolate=True)
             if self.debias_endpoints and len(p) >= 100:
-                # Stage-2 slope-bounded tail correction removes power-law Eddington
-                # and regression-to-the-mean boundary compression at spectrum tails
-                # while keeping the interior calibration slope tightly bounded.
+                # Data-driven, prior-independent inverse forward-response correction:
+                # compute median(p1 | t) in true-energy quantile bins and invert
+                # monotonically with bounded local slope, avoiding any hardcoded
+                # energy knots or spectral-index bake-in.
                 p1 = self.pchip_model(p)
-                lo_mask = t < 2.35
-                hi_mask = t > 3.35
-                if np.sum(lo_mask) >= 10 and np.sum(hi_mask) >= 10:
-                    b_lo = float(np.median(p1[lo_mask] - t[lo_mask]))
-                    b_hi = float(np.median(p1[hi_mask] - t[hi_mask]))
-                    if abs(b_lo) > 0.015 or abs(b_hi) > 0.015:
-                        knots_p1 = np.array([1.70, 2.50, 2.80, 3.15, 3.55, 4.30])
-                        knots_t2 = np.array([
-                            1.70 - 0.39 * b_lo,
-                            2.50 - 0.39 * b_lo,
-                            2.80 - 0.10 * b_lo,
-                            3.15 - 0.15 * b_hi,
-                            3.55 - 1.08 * b_hi,
-                            4.30 - 1.28 * b_hi,
-                        ])
-                        if np.all(np.diff(knots_t2) > 0):
-                            self.stage2_model = PchipInterpolator(
-                                knots_p1, knots_t2, extrapolate=True
-                            )
+                n_q = max(6, min(20, len(t) // max(20, self.min_samples_per_bin)))
+                q_edges = np.unique(np.percentile(t, np.linspace(2, 98, n_q + 1)))
+                m_knots: list[float] = []
+                t_knots_s2: list[float] = []
+                for idx in range(len(q_edges) - 1):
+                    lo_e, hi_e = q_edges[idx], q_edges[idx + 1]
+                    mask_k = (t >= lo_e) & (t <= hi_e if idx == len(q_edges) - 2 else t < hi_e)
+                    if int(np.sum(mask_k)) >= 10:
+                        m_knots.append(float(np.median(p1[mask_k])))
+                        t_knots_s2.append(float(np.median(t[mask_k])))
+                if len(m_knots) >= 4:
+                    order = np.argsort(m_knots)
+                    m_sorted = np.asarray(m_knots, dtype=np.float64)[order]
+                    t_sorted = np.asarray(t_knots_s2, dtype=np.float64)[order]
+                    clean_m = [float(m_sorted[0])]
+                    clean_ts2 = [float(t_sorted[0])]
+                    for idx in range(1, len(m_sorted)):
+                        dm = float(m_sorted[idx]) - clean_m[-1]
+                        dt = float(t_sorted[idx]) - clean_ts2[-1]
+                        if dm > 1e-4 and dt > 1e-4:
+                            slope = dt / dm
+                            if 0.35 <= slope <= 2.8:
+                                clean_m.append(float(m_sorted[idx]))
+                                clean_ts2.append(float(t_sorted[idx]))
+                    if len(clean_m) >= 4:
+                        self.stage2_model = PchipInterpolator(
+                            np.asarray(clean_m, dtype=np.float64),
+                            np.asarray(clean_ts2, dtype=np.float64),
+                            extrapolate=False,
+                        )
+                        self._stage2_bounds = (
+                            float(clean_m[0]),
+                            float(clean_m[-1]),
+                            float(clean_ts2[0]),
+                            float(clean_ts2[-1]),
+                        )
         else:
             raise ValueError(f"Unknown calibration method: {self.method}")
 
@@ -139,5 +157,11 @@ class EnergyCalibrator:
         else:
             out = self.pchip_model(p_flat)
             if self.stage2_model is not None:
-                out = self.stage2_model(out)
+                x_lo, x_hi, y_lo, y_hi = self._stage2_bounds
+                mid = self.stage2_model(np.clip(out, x_lo, x_hi))
+                out = np.where(
+                    out < x_lo,
+                    y_lo + (out - x_lo),
+                    np.where(out > x_hi, y_hi + (out - x_hi), mid),
+                )
             return out

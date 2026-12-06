@@ -682,7 +682,7 @@ class EventViewerWidget(QWidget):
         self.hillas_table.setRowCount(0)
         for t_idx in range(min(n_tel_ev, len(self.camera_views))):
             restored = restore_low_gain_traces(traces_all[t_idx], gains_all[t_idx], low_gain_factor=low_gain_factor)
-            dp = double_pass_fadc_clean(restored, camera)
+            dp = double_pass_fadc_clean(restored, camera, ac_coupled=bool(ev.get("ac_coupled", False)))
             h_dp = compute_hillas(camera, dp.charges, dp.mask) if np.count_nonzero(dp.mask) >= 3 else None
 
             if mode == "DoublePass Cleaned (VERITAS)":
