@@ -511,3 +511,77 @@ def test_compute_irf_and_spectrum_from_arrays_wstat_and_manifest(tmp_path):
     assert out["n_off"] is not None
     assert out["fit"]["success"]
     assert "unfolded_ul95" in out and "is_ul_unfold" in out
+
+
+def test_scale_manifest_for_chunks_eliminates_cohort_split_step():
+    from analysis.irf import build_effective_area_from_manifest, scale_manifest_for_chunks
+
+    rng = np.random.default_rng(77)
+    true_aeff = 0.25 * np.pi * (250.0 ** 2)
+
+    # Session 0: Low-E [20, 200] GeV, R=350 m, 10 chunks, 40% (chunks 0..3) in test_chunks
+    # Session 1: High-E [200, 10000] GeV, R=650 m, 20 chunks, 10% (chunks 10..11) in test_chunks
+    # Session 2: Hadron-only top-up (0 gammas, 5000 hadrons)
+    n0_thr, n1_thr = 100_000, 200_000
+    s0_hist = [{"chunk_idx": c, "gammas_saved": 100, "hadrons_saved": 50} for c in range(10)]
+    s1_hist = [{"chunk_idx": 10 + c, "gammas_saved": 100, "hadrons_saved": 50} for c in range(20)]
+    s2_hist = [{"chunk_idx": 30, "gammas_saved": 0, "hadrons_saved": 50}]
+
+    manifest = {
+        "sessions": [
+            {
+                "sim_version": "v3.0",
+                "gammas_thrown_session": n0_thr,
+                "hadrons_thrown_session": 20_000,
+                "gammas_saved_session": 1000,
+                "hadrons_saved_session": 500,
+                "chunk_history": s0_hist,
+                "params": {"e_min": 20.0, "e_max": 200.0, "spectral_index": 2.0, "impact_radius": 350.0},
+            },
+            {
+                "sim_version": "v3.0",
+                "gammas_thrown_session": n1_thr,
+                "hadrons_thrown_session": 40_000,
+                "gammas_saved_session": 2000,
+                "hadrons_saved_session": 1000,
+                "chunk_history": s1_hist,
+                "params": {"e_min": 200.0, "e_max": 10000.0, "spectral_index": 2.0, "impact_radius": 650.0},
+            },
+            {
+                "sim_version": "v3.0",
+                "gammas_thrown_session": 0,
+                "hadrons_thrown_session": 5_000,
+                "gammas_saved_session": 0,
+                "hadrons_saved_session": 50,
+                "chunk_history": s2_hist,
+                "params": {"e_min": 20.0, "e_max": 200.0, "spectral_index": 2.0, "impact_radius": 350.0},
+            },
+        ]
+    }
+
+    test_chunks = [0, 1, 2, 3, 10, 11, 30]
+    scaled = scale_manifest_for_chunks(manifest, test_chunks)
+    assert len(scaled["sessions"]) == 3
+    assert scaled["sessions"][0]["gammas_thrown_session"] == int(round(0.40 * n0_thr))
+    assert scaled["sessions"][1]["gammas_thrown_session"] == int(round(0.10 * n1_thr))
+    assert scaled["sessions"][2]["gammas_thrown_session"] == 0
+    assert scaled["sessions"][2]["hadrons_thrown_session"] == 5_000
+
+    # Simulate events strictly from the selected chunks (40% of Low-E, 10% of High-E)
+    u0 = rng.random(int(round(0.40 * n0_thr)))
+    e0 = 20.0 / (1.0 - u0 * (1.0 - 20.0 / 200.0))
+    sel0 = e0[rng.random(len(e0)) < (true_aeff / (np.pi * 350.0 ** 2))]
+
+    u1 = rng.random(int(round(0.10 * n1_thr)))
+    e1 = 200.0 / (1.0 - u1 * (1.0 - 200.0 / 10000.0))
+    sel1 = e1[rng.random(len(e1)) < (true_aeff / (np.pi * 650.0 ** 2))]
+
+    all_sel = np.concatenate([sel0, sel1])
+    res = build_effective_area_from_manifest(
+        scaled, all_sel, np.ones(len(all_sel), dtype=bool), n_bins=12
+    )
+    rel_err = np.abs(res["aeff"] - true_aeff) / true_aeff
+    z_scores = np.abs(res["aeff"] - true_aeff) / np.maximum(res["aeff_err"], 1.0)
+    assert np.all(rel_err[:6] < 0.08)
+    assert np.median(z_scores) < 1.5
+    assert np.all(z_scores < 3.5)

@@ -2420,6 +2420,7 @@ def evaluate_existing_model_on_dataset(
     split_manifest_path = os.path.join(dataset_root, "split_manifest.json")
     n_train_split = 0
     val_fraction_eval = 1.0
+    test_chunks_eval: List[int] = []
     if os.path.isfile(split_manifest_path):
         try:
             with open(split_manifest_path, "r", encoding="utf-8") as fh:
@@ -2442,6 +2443,7 @@ def evaluate_existing_model_on_dataset(
                 cv_folds = 1
                 n_train_split = int(len(split_info.get("train_indices", [])))
                 val_fraction_eval = float(len(test_idx)) / float(max(len(te_arr), 1))
+                test_chunks_eval = [int(c) for c in split_info.get("test_chunks", [])]
                 te_arr = te_arr[test_idx]
                 pe_raw = pe_raw[test_idx]
                 tc_arr = tc_arr[test_idx]
@@ -2543,6 +2545,7 @@ def evaluate_existing_model_on_dataset(
         "pred_class_score": pc_arr,
         "pred_energy_sigma": sig_arr,
         "val_fraction": val_fraction_eval,
+        "test_chunks": test_chunks_eval,
     }
     if geom_sky:
         cached_results.update(geom_sky)
@@ -2816,6 +2819,7 @@ def compute_irf_and_spectrum_from_arrays(
         N_TRUE_ENERGY_BINS,
         build_effective_area_from_manifest,
         compute_energy_threshold,
+        scale_manifest_for_chunks,
     )
     from analysis.spectral_fit import (
         _session_exposure_weights,
@@ -2878,6 +2882,16 @@ def compute_irf_and_spectrum_from_arrays(
         obs_frac = 1.0
 
     val_frac = float(results.get("val_fraction", 1.0)) if "val_fraction" in results else 1.0
+    val_frac_manifest = val_frac
+    test_chunks = results.get("test_chunks") or []
+    if (
+        manifest
+        and manifest.get("sessions")
+        and test_chunks
+        and any(s.get("chunk_history") for s in manifest["sessions"])
+    ):
+        manifest = scale_manifest_for_chunks(manifest, test_chunks)
+        val_frac_manifest = 1.0
     # Contract: n_thrown_gammas is the thrown count corresponding to `results`
     n_thrown = max(int(n_thrown_gammas), n_g)
 
@@ -2888,11 +2902,16 @@ def compute_irf_and_spectrum_from_arrays(
             "sessions": [
                 {
                     **s,
-                    "gammas_thrown_session": max(
-                        1, int(round(int(s.get("gammas_thrown_session", 0)) * val_frac * irf_frac))
+                    "gammas_thrown_session": (
+                        max(
+                            1,
+                            int(round(int(s.get("gammas_thrown_session", 0)) * val_frac_manifest * irf_frac)),
+                        )
+                        if int(s.get("gammas_thrown_session", 0)) > 0
+                        else 0
                     ),
                     "hadrons_thrown_session": max(
-                        0, int(round(int(s.get("hadrons_thrown_session", 0)) * val_frac * irf_frac))
+                        0, int(round(int(s.get("hadrons_thrown_session", 0)) * val_frac_manifest * irf_frac))
                     ),
                 }
                 for s in manifest["sessions"]
@@ -2903,11 +2922,16 @@ def compute_irf_and_spectrum_from_arrays(
             "sessions": [
                 {
                     **s,
-                    "gammas_thrown_session": max(
-                        1, int(round(int(s.get("gammas_thrown_session", 0)) * val_frac * obs_frac))
+                    "gammas_thrown_session": (
+                        max(
+                            1,
+                            int(round(int(s.get("gammas_thrown_session", 0)) * val_frac_manifest * obs_frac)),
+                        )
+                        if int(s.get("gammas_thrown_session", 0)) > 0
+                        else 0
                     ),
                     "hadrons_thrown_session": max(
-                        0, int(round(int(s.get("hadrons_thrown_session", 0)) * val_frac * obs_frac))
+                        0, int(round(int(s.get("hadrons_thrown_session", 0)) * val_frac_manifest * obs_frac))
                     ),
                 }
                 for s in manifest["sessions"]
@@ -3178,6 +3202,13 @@ def _extract_geometric_sky_for_gnn(
 ) -> Dict[str, Any]:
     """Attempt geometric arrival-direction reconstruction from raw files for GNN skymaps."""
     try:
+        ds_root = resolve_pyg_dataset_root(test_data_path)
+        if os.path.isdir(os.path.join(ds_root, "raw")):
+            from analysis.irf import extract_dataset_geometric_sky
+
+            sky = extract_dataset_geometric_sky(ds_root)
+            if len(sky.get("sky_dx_deg", ())) == n_expected:
+                return sky
         if not os.path.exists(test_data_path) or n_expected > 10000:
             return {}
         events = load_events_universal(test_data_path, array_preset=array_model.preset_name)

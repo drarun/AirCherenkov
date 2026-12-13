@@ -975,7 +975,11 @@ def run_mc_closure_test(
                 "sessions": [
                     {
                         **s,
-                        "gammas_thrown_session": max(1, int(round(int(s.get("gammas_thrown_session", 0)) * irf_g_frac))),
+                        "gammas_thrown_session": (
+                            max(1, int(round(int(s.get("gammas_thrown_session", 0)) * irf_g_frac)))
+                            if int(s.get("gammas_thrown_session", 0)) > 0
+                            else 0
+                        ),
                     }
                     for s in manifest["sessions"]
                 ],

@@ -15,8 +15,12 @@ Usage
 """
 
 import argparse
+import concurrent.futures
+import hashlib
 import json
+import multiprocessing
 import os
+import re
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -239,6 +243,271 @@ def build_effective_area_from_manifest(
         "thrown_area_m2": max_thrown_area,
         "versions": sorted(versions),
     }
+
+
+def _load_manifest_dict(manifest_or_path) -> dict:
+    """Load a sim_manifest.json dict from a dict, file path, or dataset directory."""
+    if isinstance(manifest_or_path, dict):
+        return manifest_or_path
+    p = str(manifest_or_path)
+    if os.path.isdir(p):
+        cand = os.path.join(p, "sim_manifest.json")
+        if not os.path.isfile(cand):
+            cand = os.path.join(p, "raw", "sim_manifest.json")
+        p = cand
+    with open(p, "r", encoding="utf-8") as mf:
+        return json.load(mf)
+
+
+def scale_manifest_for_chunks(manifest_or_path, chunk_ids) -> dict:
+    """Scale each session's thrown counts proportionally to the subset of chunks in ``chunk_ids``."""
+    manifest = _load_manifest_dict(manifest_or_path)
+    cset = {int(c) for c in (chunk_ids or ())}
+    if not cset:
+        return dict(manifest)
+
+    new_sessions = []
+    for s in manifest.get("sessions") or []:
+        hist = s.get("chunk_history") or []
+        if not hist:
+            new_sessions.append(dict(s))
+            continue
+
+        g_tot = int(s.get("gammas_saved_session", 0)) or sum(
+            int(ch.get("gammas_saved", 0)) for ch in hist
+        )
+        h_tot = int(s.get("hadrons_saved_session", 0)) or sum(
+            int(ch.get("hadrons_saved", 0)) for ch in hist
+        )
+        sub_hist = [ch for ch in hist if int(ch.get("chunk_idx", -1)) in cset]
+        g_sub = sum(int(ch.get("gammas_saved", 0)) for ch in sub_hist)
+        h_sub = sum(int(ch.get("hadrons_saved", 0)) for ch in sub_hist)
+
+        g_thr_orig = int(s.get("gammas_thrown_session", 0))
+        h_thr_orig = int(s.get("hadrons_thrown_session", 0))
+        g_thr = (
+            int(round(g_thr_orig * (g_sub / g_tot)))
+            if (g_tot > 0 and g_sub > 0 and g_thr_orig > 0)
+            else 0
+        )
+        h_thr = (
+            int(round(h_thr_orig * (h_sub / h_tot)))
+            if (h_tot > 0 and h_sub > 0 and h_thr_orig > 0)
+            else 0
+        )
+        if g_thr > 0 or h_thr > 0:
+            new_sessions.append(
+                {
+                    **s,
+                    "gammas_thrown_session": g_thr,
+                    "hadrons_thrown_session": h_thr,
+                    "gammas_saved_session": g_sub,
+                    "hadrons_saved_session": h_sub,
+                    "chunk_history": sub_hist,
+                }
+            )
+    return {**manifest, "sessions": new_sessions}
+
+
+def _extract_chunk_geom_rows(raw_file: str) -> dict:
+    """Extract geometric stereo & pointing metadata for events matching CherenkovDataset."""
+    from analysis.dataset import _get_worker_geometry
+    from recon.ml_stereo import extract_stereo_features
+
+    cam, telescopes, _, _, _, trigger = _get_worker_geometry()
+    m_chunk = re.search(r"(\d+)\.pt$", os.path.basename(raw_file))
+    chunk_id_int = int(m_chunk.group(1)) if m_chunk is not None else -1
+
+    sim_data = torch.load(raw_file, map_location="cpu", weights_only=False)
+    rows = {
+        "reco_zen": [],
+        "reco_azi": [],
+        "reco_core_x_m": [],
+        "reco_core_y_m": [],
+        "pnt_zen": [],
+        "pnt_azi": [],
+        "true_zen": [],
+        "true_azi": [],
+        "true_core_x_m": [],
+        "true_core_y_m": [],
+        "energy_gev": [],
+        "label": [],
+        "wobble_dir": [],
+        "chunk_id": [],
+    }
+    if not isinstance(sim_data, list):
+        return rows
+
+    for evt in sim_data:
+        traces_all = np.asarray(evt["fadc_traces"], dtype=np.float32)
+        gains_all = np.asarray(evt["gain_flags"], dtype=np.float32)
+        zen_deg = float(evt.get("zenith_deg", 30.0))
+        azi_deg = float(evt.get("azimuth_deg", 0.0))
+        ac_coupled = bool(evt.get("ac_coupled", False))
+
+        stereo_vec, restored_traces, dp_results, hillas_results = extract_stereo_features(
+            traces_all,
+            telescopes,
+            cam,
+            pointing_zenith_deg=zen_deg,
+            pointing_azimuth_deg=azi_deg,
+            gain_flags=gains_all,
+            include_extended=True,
+            return_intermediates=True,
+            ac_coupled=ac_coupled,
+        )
+        if stereo_vec[56] < 0.5:
+            continue
+
+        n_valid_tels = 0
+        for tel_idx in range(len(restored_traces)):
+            dp = dp_results[tel_idx]
+            h = hillas_results[tel_idx]
+            n_clean_pix = int(np.count_nonzero(dp.mask))
+            clean_charge = float(np.sum(dp.charges[dp.mask])) if n_clean_pix > 0 else 0.0
+            if n_clean_pix < 3 or clean_charge < 35.0:
+                continue
+            img_sum = np.sum(restored_traces[tel_idx], axis=1)
+            is_trig_hw, _ = trigger.evaluate(img_sum, dp.arrival_times_ns)
+            if not is_trig_hw and clean_charge < 60.0:
+                continue
+            if h is None or h.size < 35.0:
+                continue
+            n_valid_tels += 1
+
+        if n_valid_tels < 2:
+            continue
+
+        rows["reco_zen"].append(float(stereo_vec[59]))
+        rows["reco_azi"].append(float(stereo_vec[60]))
+        rows["reco_core_x_m"].append(float(stereo_vec[57]))
+        rows["reco_core_y_m"].append(float(stereo_vec[58]))
+        rows["pnt_zen"].append(zen_deg)
+        rows["pnt_azi"].append(azi_deg)
+        rows["true_zen"].append(float(evt.get("true_zenith_deg", zen_deg)))
+        rows["true_azi"].append(float(evt.get("true_azimuth_deg", azi_deg)))
+        rows["true_core_x_m"].append(float(evt.get("impact_x", 0.0)))
+        rows["true_core_y_m"].append(float(evt.get("impact_y", 0.0)))
+        rows["energy_gev"].append(float(evt["energy"]))
+        rows["label"].append(int(evt["label"]))
+        rows["wobble_dir"].append(str(evt.get("wobble_dir") or "N"))
+        rows["chunk_id"].append(chunk_id_int)
+
+    return rows
+
+
+def extract_dataset_geometric_sky(dataset_root: str, max_workers: int = 8) -> dict:
+    """Compute and cache 1-to-1 geometric stereo sky coordinates aligned with CherenkovDataset."""
+    from gui.skymap import reconstruct_sky_offsets_for_events
+
+    raw_dir = os.path.join(dataset_root, "raw")
+    if not os.path.isdir(raw_dir):
+        return {}
+    raw_names = sorted(
+        f for f in os.listdir(raw_dir)
+        if os.path.isfile(os.path.join(raw_dir, f)) and f.endswith(".pt")
+    )
+    if not raw_names:
+        return {}
+    raw_paths = [os.path.join(raw_dir, f) for f in raw_names]
+
+    fp_items = []
+    for name, path in zip(raw_names, raw_paths):
+        st = os.stat(path)
+        fp_items.append([name, int(st.st_mtime_ns), int(st.st_size)])
+    fp_hash = hashlib.sha256(json.dumps(fp_items).encode("utf-8")).hexdigest()
+
+    proc_dir = os.path.join(dataset_root, "processed")
+    os.makedirs(proc_dir, exist_ok=True)
+    cache_path = os.path.join(proc_dir, "geom_sky_cache.npz")
+
+    if os.path.isfile(cache_path):
+        try:
+            with np.load(cache_path, allow_pickle=False) as cached:
+                if str(cached["fingerprint"].item()) == fp_hash:
+                    out = {k: cached[k] for k in cached.files if k != "fingerprint"}
+                    out["wobble_offset_deg"] = float(out["wobble_offset_deg"].item())
+                    out["directions_estimated"] = False
+                    return out
+        except Exception:
+            pass
+
+    if len(raw_paths) >= 2:
+        n_workers = min(max_workers, max(1, (os.cpu_count() or 2) - 1), len(raw_paths))
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=n_workers,
+                mp_context=multiprocessing.get_context("spawn"),
+            ) as pool:
+                chunk_rows = list(pool.map(_extract_chunk_geom_rows, raw_paths))
+        except Exception:
+            chunk_rows = [_extract_chunk_geom_rows(rf) for rf in raw_paths]
+    else:
+        chunk_rows = [_extract_chunk_geom_rows(raw_paths[0])]
+
+    merged = {k: [] for k in chunk_rows[0]}
+    for cr in chunk_rows:
+        for k, vals in cr.items():
+            merged[k].extend(vals)
+
+    n = len(merged["reco_zen"])
+    reco_zen = np.asarray(merged["reco_zen"], dtype=np.float64)
+    reco_azi = np.asarray(merged["reco_azi"], dtype=np.float64)
+    true_zen = np.asarray(merged["true_zen"], dtype=np.float64)
+    true_azi = np.asarray(merged["true_azi"], dtype=np.float64)
+
+    dz = reco_zen - true_zen
+    da = ((reco_azi - true_azi + 180.0) % 360.0 - 180.0) * np.sin(np.radians(true_zen))
+    th2_deg2 = dz * dz + da * da
+
+    light_events = [
+        {
+            "zenith_deg": pz,
+            "azimuth_deg": pa,
+            "true_zenith_deg": tz,
+            "true_azimuth_deg": ta,
+            "label": lb,
+            "wobble_dir": wd,
+        }
+        for pz, pa, tz, ta, lb, wd in zip(
+            merged["pnt_zen"],
+            merged["pnt_azi"],
+            merged["true_zen"],
+            merged["true_azi"],
+            merged["label"],
+            merged["wobble_dir"],
+        )
+    ]
+    sky = reconstruct_sky_offsets_for_events(light_events, reco_zen, reco_azi)
+
+    out_arrays = {
+        "sky_dx_deg": np.asarray(sky["sky_dx_deg"], dtype=np.float64),
+        "sky_dy_deg": np.asarray(sky["sky_dy_deg"], dtype=np.float64),
+        "cam_dx_deg": np.asarray(sky["cam_dx_deg"], dtype=np.float64),
+        "cam_dy_deg": np.asarray(sky["cam_dy_deg"], dtype=np.float64),
+        "wob_x_deg": np.asarray(sky["wob_x_deg"], dtype=np.float64),
+        "wob_y_deg": np.asarray(sky["wob_y_deg"], dtype=np.float64),
+        "th2_deg2": th2_deg2,
+        "reco_zen_deg": reco_zen,
+        "reco_azi_deg": reco_azi,
+        "true_zen_deg": true_zen,
+        "true_azi_deg": true_azi,
+        "reco_core_x_m": np.asarray(merged["reco_core_x_m"], dtype=np.float64),
+        "reco_core_y_m": np.asarray(merged["reco_core_y_m"], dtype=np.float64),
+        "true_core_x_m": np.asarray(merged["true_core_x_m"], dtype=np.float64),
+        "true_core_y_m": np.asarray(merged["true_core_y_m"], dtype=np.float64),
+        "energy_gev": np.asarray(merged["energy_gev"], dtype=np.float64),
+        "label": np.asarray(merged["label"], dtype=np.int64),
+        "chunk_id": np.asarray(merged["chunk_id"], dtype=np.int64),
+        "stereo_valid": np.ones(n, dtype=bool),
+        "wobble_offset_deg": np.asarray(float(sky["wobble_offset_deg"]), dtype=np.float64),
+    }
+
+    np.savez(cache_path, fingerprint=np.asarray(fp_hash), **out_arrays)
+    out = dict(out_arrays)
+    out["wobble_offset_deg"] = float(sky["wobble_offset_deg"])
+    out["directions_estimated"] = False
+    return out
 
 
 def compute_energy_threshold(
