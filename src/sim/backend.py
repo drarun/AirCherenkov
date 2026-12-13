@@ -232,10 +232,10 @@ def _packet_chunk_limit(device):
     if device.type == 'cuda':
         try:
             free_bytes, _ = torch.cuda.mem_get_info(device)
-            return max(1_000_000, min(5_000_000, int(free_bytes * 0.35) // 128))
+            return max(250_000, min(1_500_000, int(free_bytes * 0.25) // 256))
         except Exception:
-            return 1_000_000
-    return 1_000_000
+            return 500_000
+    return 500_000
 
 
 def _resolve_seg_mass_torch(seg_mass_gev, n_segments, device):

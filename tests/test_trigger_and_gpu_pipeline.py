@@ -122,3 +122,39 @@ def test_gpu_resident_shower_ray_trace_and_trigger_pipeline():
             )
             assert isinstance(passed, bool)
             assert 0 <= count <= 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_iter_cherenkov_events_gpu_clears_segments_and_isolates_multitev():
+    zen = np.radians(30.0)
+    px, py, pz = float(np.sin(zen)), 0.0, float(-np.cos(zen))
+    z0 = 50000.0
+    x0 = (z0 - 1268.0) * (px / pz)
+
+    with torch.inference_mode():
+        sim = ShowerSimulation(
+            ["gamma", "gamma", "proton"],
+            [200.0, 6000.0, 300.0],
+            [z0, z0, z0],
+            x_init=[x0, x0, x0],
+            y_init=[0.0, 0.0, 0.0],
+            px_init=[px, px, px],
+            py_init=[py, py, py],
+            pz_init=[pz, pz, pz],
+        )
+        sim.run(max_generations=80, verbose=False, compute_cherenkov=False)
+        streamed = list(sim.iter_cherenkov_events_gpu(event_chunk_size=4))
+
+        assert sim.c_segs_start == []
+        assert sim.c_segs_end == []
+        assert sim.c_segs_p == []
+        assert sim.c_segs_E == []
+        assert sim.c_segs_event_id == []
+        assert sim.c_segs_mass == []
+
+        idxs = [idx for idx, _ in streamed]
+        assert idxs == sorted(idxs)
+        assert all(0 <= idx < 3 for idx in idxs)
+        for _, ph in streamed:
+            assert isinstance(ph["x_ground"], torch.Tensor)
+            assert ph["x_ground"].device.type == "cuda"

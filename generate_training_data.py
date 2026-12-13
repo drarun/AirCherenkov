@@ -363,7 +363,7 @@ def generate_training_data(
 
             passed_trigger_count_in_batch = 0
             event_iter = (
-                sim.iter_cherenkov_events_gpu(event_chunk_size=8)
+                sim.iter_cherenkov_events_gpu(event_chunk_size=4)
                 if use_gpu_fast
                 else (
                     (idx, sim.cherenkov_photons_by_event.get(idx, {}))
@@ -372,6 +372,7 @@ def generate_training_data(
             )
             for i, photons in event_iter:
                 if len(photons.get('x_ground', [])) == 0:
+                    del photons
                     continue
 
                 # Randomize core impact position within disk centered on the VERITAS array
@@ -465,6 +466,14 @@ def generate_training_data(
                         'array_preset': 'VERITAS',
                         'ac_coupled': True,
                     })
+
+                del photons
+                if use_gpu_fast:
+                    del traces_gpu, gains_gpu
+
+            del event_iter, sim
+            if use_gpu_fast:
+                torch.cuda.empty_cache()
 
             events_remaining = gammas_needed + hadrons_needed
             events_completed_session += passed_trigger_count_in_batch

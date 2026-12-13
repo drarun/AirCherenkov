@@ -869,21 +869,27 @@ class ShowerSimulation:
             n_phot = sum(len(d.get('x_ground', [])) for d in self.cherenkov_photons_by_event.values())
             print(f"      Cherenkov pool: {n_phot:,} photons ({time.time()-t1:.1f}s)")
 
-    def iter_cherenkov_events_gpu(self, *, event_chunk_size: int = 8):
+    def iter_cherenkov_events_gpu(self, *, event_chunk_size: int = 4):
         """Stream GPU-resident Cherenkov photon dicts in bounded event chunks to avoid VRAM OOM."""
         from sim.backend import compute_cherenkov_pool_gpu
         if not self.c_segs_start:
             return
 
         starts = torch.cat(self.c_segs_start, dim=0)
+        self.c_segs_start.clear()
         ends = torch.cat(self.c_segs_end, dim=0)
+        self.c_segs_end.clear()
         ps = torch.cat(self.c_segs_p, dim=0)
+        self.c_segs_p.clear()
         Es = torch.cat(self.c_segs_E, dim=0)
+        self.c_segs_E.clear()
         evts = torch.cat(self.c_segs_event_id, dim=0).to(torch.int64)
+        self.c_segs_event_id.clear()
         if self.c_segs_mass and sum(m.numel() for m in self.c_segs_mass) == Es.numel():
             masses = torch.cat(self.c_segs_mass, dim=0)
         else:
             masses = torch.full_like(Es, M_ELECTRON_GEV)
+        self.c_segs_mass.clear()
 
         ppp_list = []
         for i in range(self.batch_size):
@@ -901,14 +907,24 @@ class ShowerSimulation:
 
         field_keys = ('x_emit', 'y_emit', 'z_emit', 'x_ground', 'y_ground', 'weight')
         step_sz = max(1, int(event_chunk_size))
-        for start_ev in range(0, self.batch_size, step_sz):
-            end_ev = min(start_ev + step_sz, self.batch_size)
-            n_sub = end_ev - start_ev
-            mask = (evts >= start_ev) & (evts < end_ev)
+        start_ev = 0
+        while start_ev < self.batch_size:
+            if start_ev < len(self.primary_energies) and self.primary_energies[start_ev] >= 5000.0:
+                end_ev = start_ev + 1
+            else:
+                end_ev = min(start_ev + step_sz, self.batch_size)
+                for k in range(start_ev + 1, end_ev):
+                    if k < len(self.primary_energies) and self.primary_energies[k] >= 5000.0:
+                        end_ev = k
+                        break
+            cur_start, cur_end = start_ev, end_ev
+            start_ev = end_ev
+            n_sub = cur_end - cur_start
+            mask = (evts >= cur_start) & (evts < cur_end)
             if not bool(mask.any()):
                 continue
 
-            sub_evts = (evts[mask] - start_ev).to(torch.int32)
+            sub_evts = (evts[mask] - cur_start).to(torch.int32)
             pool = compute_cherenkov_pool_gpu(
                 starts[mask, 0], starts[mask, 1], starts[mask, 2],
                 ends[mask, 0], ends[mask, 1], ends[mask, 2],
@@ -937,9 +953,11 @@ class ShowerSimulation:
                     entry = {k: sorted_fields[k][offset:offset + cnt] for k in field_keys}
                     if z_g is not None:
                         entry['z_ground'] = z_g
-                    yield start_ev + local_i, entry
+                    yield cur_start + local_i, entry
                     offset += cnt
             del sorted_fields
+
+        del starts, ends, ps, Es, evts, masses, ppp_by_event, seg_ppp
 
     def calculate_cherenkov_pool(self, *, keep_on_device: bool = False):
         from sim.backend import compute_cherenkov_pool_gpu
@@ -956,6 +974,13 @@ class ShowerSimulation:
             masses = torch.cat(self.c_segs_mass, dim=0)
         else:
             masses = torch.full_like(Es, M_ELECTRON_GEV)
+        if keep_on_device:
+            self.c_segs_start.clear()
+            self.c_segs_end.clear()
+            self.c_segs_p.clear()
+            self.c_segs_E.clear()
+            self.c_segs_event_id.clear()
+            self.c_segs_mass.clear()
 
         if keep_on_device and self.device.type == 'cuda':
             ppp_list = []
