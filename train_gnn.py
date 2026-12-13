@@ -13,11 +13,14 @@ Features:
 import os
 import sys
 import gc
+import json
+import time
 import signal
 import argparse
 
 sys.path.insert(0, 'src')
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -100,13 +103,18 @@ def train_networks():
                         help="Path to save the best model weights")
     parser.add_argument("--epochs", type=int, default=15,
                         help="Total number of training epochs")
-    parser.add_argument("--batch_size", type=int, default=64,
+    parser.add_argument("--batch_size", type=int, default=32,
                         help="Batch size for DataLoader")
+    parser.add_argument("--vram_fraction", type=float, default=0.70,
+                        help="Fraction of GPU VRAM to cap per-process allocation")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from latest checkpoint if available")
     parser.add_argument("--finetune_from", type=str, default="data/spatiotemporal_gnn_v7.pt",
                         help="Path to model weights to initialize from (fine-tuning)")
     args = parser.parse_args()
+
+    torch.manual_seed(42)
+    np.random.seed(42)
 
     checkpoint_path = args.model_path.replace(".pt", "_checkpoint.pt")
     best_model_path = args.model_path
@@ -226,7 +234,8 @@ def train_networks():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision('high')
-        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.benchmark = False  # variable node counts per batch -> autotune thrash
+        torch.cuda.set_per_process_memory_fraction(args.vram_fraction)
         
     model = SpatiotemporalGNN().to(device)
 
@@ -288,6 +297,9 @@ def train_networks():
     oom_count = 0
 
     for epoch in range(start_epoch, args.epochs):
+        t_epoch = time.perf_counter()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         model.train()
         total_loss = 0.0
         batches_ok = 0
@@ -388,8 +400,11 @@ def train_networks():
 
         val_loss = val_loss / max(val_count, 1)
 
+        epoch_dt = time.perf_counter() - t_epoch
+        peak_res_mb = (torch.cuda.max_memory_reserved() / 1048576.0) if torch.cuda.is_available() else 0.0
         print(f"Epoch {epoch + 1:03d} | Train Loss: {train_loss:.4f} "
-              f"| Val Loss: {val_loss:.4f}"
+              f"| Val Loss: {val_loss:.4f} | Time: {epoch_dt:.1f}s "
+              f"| Peak VRAM Reserved: {peak_res_mb:.0f} MB"
               + (f" | OOMs skipped: {oom_count}" if oom_count else ""))
 
         scheduler.step()
@@ -405,6 +420,11 @@ def train_networks():
 
         save_checkpoint(checkpoint_path, model, optimizer, scheduler, scaler,
                         epoch, best_val_loss)
+
+        pause_path = os.path.join(args.root, "PAUSE_TRAINING")
+        if os.path.exists(pause_path):
+            print(f"  >> Pause sentinel detected ({pause_path}). Stopping cleanly after epoch {epoch + 1}.")
+            return
 
         gc.collect()
         if torch.cuda.is_available():

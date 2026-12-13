@@ -37,9 +37,28 @@ class EnergyCalibrator:
         self.iso_model: IsotonicRegression | None = None
         self.pchip_model: PchipInterpolator | None = None
         self.stage2_model: PchipInterpolator | None = None
+        self._pchip_knots = None
+        self._stage2_knots = None
         self.min_reco = -np.inf
         self.max_reco = np.inf
         self.is_fitted = False
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        if state.get("_pchip_knots") is not None:
+            state["pchip_model"] = None
+        if state.get("_stage2_knots") is not None:
+            state["stage2_model"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__dict__.setdefault("_pchip_knots", None)
+        self.__dict__.setdefault("_stage2_knots", None)
+        if self._pchip_knots is not None and self.pchip_model is None:
+            self.pchip_model = PchipInterpolator(*self._pchip_knots, extrapolate=True)
+        if self._stage2_knots is not None and self.stage2_model is None:
+            self.stage2_model = PchipInterpolator(*self._stage2_knots, extrapolate=False)
 
     def fit(self, pred_log10_e: np.ndarray, true_log10_e: np.ndarray):
         """Fit calibration mapping from predicted to true log10 energy.
@@ -55,6 +74,8 @@ class EnergyCalibrator:
         self.min_reco = float(np.min(p))
         self.max_reco = float(np.max(p))
         self.stage2_model = None
+        self._pchip_knots = None
+        self._stage2_knots = None
 
         if self.method == "isotonic":
             self.iso_model = IsotonicRegression(increasing=True, out_of_bounds="clip")
@@ -90,7 +111,11 @@ class EnergyCalibrator:
                     clean_p.append(p_knots[i])
                     clean_t.append(t_knots[i])
 
-            self.pchip_model = PchipInterpolator(clean_p, clean_t, extrapolate=True)
+            self._pchip_knots = (
+                np.asarray(clean_p, dtype=np.float64),
+                np.asarray(clean_t, dtype=np.float64),
+            )
+            self.pchip_model = PchipInterpolator(*self._pchip_knots, extrapolate=True)
             if self.debias_endpoints and len(p) >= 100:
                 # Data-driven, prior-independent inverse forward-response correction:
                 # compute median(p1 | t) in true-energy quantile bins and invert
@@ -122,9 +147,12 @@ class EnergyCalibrator:
                                 clean_m.append(float(m_sorted[idx]))
                                 clean_ts2.append(float(t_sorted[idx]))
                     if len(clean_m) >= 4:
-                        self.stage2_model = PchipInterpolator(
+                        self._stage2_knots = (
                             np.asarray(clean_m, dtype=np.float64),
                             np.asarray(clean_ts2, dtype=np.float64),
+                        )
+                        self.stage2_model = PchipInterpolator(
+                            *self._stage2_knots,
                             extrapolate=False,
                         )
                         self._stage2_bounds = (
