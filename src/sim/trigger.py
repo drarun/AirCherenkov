@@ -78,6 +78,14 @@ class CameraTrigger:
         
         # Precompute all valid "3-pixel compact clusters" (triangles of mutually adjacent pixels)
         self.clusters = self._find_trigger_clusters()
+        self._clusters_gpu: dict[torch.device, torch.Tensor] = {}
+
+    def clusters_tensor(self, device: torch.device) -> torch.Tensor:
+        t = self._clusters_gpu.get(device)
+        if t is None:
+            t = torch.as_tensor(self.clusters, dtype=torch.int64, device=device)
+            self._clusters_gpu[device] = t
+        return t
         
     def _find_trigger_clusters(self):
         """
@@ -313,3 +321,64 @@ def evaluate_array_trigger(
                 trigger_count += 1
 
     return bool(trigger_count >= min_telescopes), int(trigger_count)
+
+
+def evaluate_array_trigger_gpu(
+    traces_gpu: torch.Tensor,
+    gains_gpu: torch.Tensor,
+    camera_trigger: CameraTrigger,
+    *,
+    min_telescopes: int = 2,
+    bin_width_ns: float = 2.0,
+    integration_bins: int = 3,
+    low_gain_factor: float = 10.0,
+) -> tuple[bool, int]:
+    """GPU-native array trigger matching ``evaluate_array_trigger`` exactly."""
+    if len(camera_trigger.clusters) == 0:
+        return False, 0
+
+    scale = torch.where(gains_gpu > 0.5, float(low_gain_factor), 1.0).to(torch.float32)
+    traces_f64 = (traces_gpu.to(torch.float32) * scale[:, :, None]).to(torch.float64)
+    n_telescopes, _, n_time_bins = traces_f64.shape
+    integ = int(integration_bins)
+    bw = float(bin_width_ns)
+
+    if n_time_bins <= integ:
+        peak_charge = traces_f64.sum(dim=2)
+        crossing_time = torch.argmax(traces_f64, dim=2).to(torch.float64) * bw
+        active_pix = peak_charge > camera_trigger.threshold
+    else:
+        window_sums = traces_f64.unfold(2, integ, 1).sum(dim=-1)
+        peak_charge = window_sums.max(dim=2).values
+        active_pix = peak_charge > camera_trigger.threshold
+        if camera_trigger.cfd_fraction > 0.0:
+            targets = torch.clamp(
+                camera_trigger.cfd_fraction * peak_charge,
+                min=camera_trigger.threshold,
+            )
+            over = active_pix[:, :, None] & (window_sums >= targets[:, :, None])
+            first_cross = torch.argmax(over.to(torch.int8), dim=2)
+            crossing_time = first_cross.to(torch.float64)
+            interp_mask = active_pix & (first_cross > 0)
+            if bool(torch.any(interp_mask)):
+                prev_idx = (first_cross - 1).clamp(min=0).unsqueeze(-1)
+                curr_idx = first_cross.unsqueeze(-1)
+                prev_v = torch.gather(window_sums, 2, prev_idx).squeeze(-1)
+                curr_v = torch.gather(window_sums, 2, curr_idx).squeeze(-1)
+                frac = ((targets - prev_v) / torch.clamp(curr_v - prev_v, min=1e-6)).clamp(0.0, 1.0)
+                crossing_time = torch.where(interp_mask, (first_cross - 1).to(torch.float64) + frac, crossing_time)
+            crossing_time = crossing_time * bw
+        else:
+            over = window_sums > camera_trigger.threshold
+            first_cross = torch.argmax(over.to(torch.int8), dim=2)
+            active_pix = torch.any(over, dim=2)
+            crossing_time = first_cross.to(torch.float64) * bw
+
+    clusters_t = camera_trigger.clusters_tensor(traces_gpu.device)
+    cluster_active = active_pix[:, clusters_t].all(dim=2)
+    cluster_times = crossing_time[:, clusters_t]
+    cluster_dt = cluster_times.max(dim=2).values - cluster_times.min(dim=2).values
+    valid_clusters = cluster_active & (cluster_dt <= camera_trigger.window)
+    tel_triggered = valid_clusters.any(dim=1)
+    trigger_count = int(tel_triggered.sum().item())
+    return bool(trigger_count >= min_telescopes), trigger_count

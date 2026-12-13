@@ -605,6 +605,48 @@ class TelescopeArray:
             raise RuntimeError("ray-tracing backend did not return every telescope result")
         return results
 
+    def ray_trace_fast_gpu(
+        self,
+        cherenkov_photons,
+        *,
+        pointing_zenith: float = 0.0,
+        pointing_azimuth: float = 0.0,
+        shower_start_altitude=None,
+    ):
+        """Zero-copy GPU ray-trace path for homogeneous telescope arrays."""
+        photons = _empty_packet_compatible(cherenkov_photons)
+        ref = self.telescopes[0]
+        config, tel_device, tel_generator, start_altitude = ref._resolved_detector(
+            nsb_rate=None,
+            device=None,
+            generator=None,
+            shower_start_altitude=shower_start_altitude,
+        )
+        telescopes = self.telescopes
+        return backend.ray_trace_array(
+            photons,
+            ref.camera.pixel_x,
+            ref.camera.pixel_y,
+            ref.camera.pixel_size,
+            [tel.x_tel for tel in telescopes],
+            [tel.y_tel for tel in telescopes],
+            [tel.z_tel for tel in telescopes],
+            [tel.mirror_radius for tel in telescopes],
+            [tel.mirror_reflectivity for tel in telescopes],
+            [tel.quantum_efficiency for tel in telescopes],
+            **config.backend_kwargs(),
+            shower_start_altitude=start_altitude,
+            pointing_zenith=pointing_zenith,
+            pointing_azimuth=pointing_azimuth,
+            optical_psf_deg=[tel.optical_psf_deg for tel in telescopes],
+            optical_time_spread_ns=[tel.optical_time_spread_ns for tel in telescopes],
+            psf_offaxis_slope=[tel.psf_offaxis_slope for tel in telescopes],
+            device=tel_device,
+            generator=tel_generator,
+            return_tensors=True,
+            trusted_photons=True,
+        )
+
 
 # Preserve the previously importable convenience symbol.
 device_info = backend.device_info

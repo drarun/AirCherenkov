@@ -847,7 +847,7 @@ class ShowerSimulation:
         self.primary_energies = state.get('primary_energies', self.primary_energies)
         self.photon_yield_factor = state['photon_yield_factor']
 
-    def run(self, max_generations=400, verbose=True):
+    def run(self, max_generations=400, verbose=True, *, keep_photons_on_device: bool = False, compute_cherenkov: bool = True):
         t0 = time.time()
         for gen in range(max_generations):
             if self.active.shape[0] == 0:
@@ -860,14 +860,88 @@ class ShowerSimulation:
 
         if verbose:
             print(f"      Cascade complete ({time.time()-t0:.1f}s)")
-            print(f"      Computing Cherenkov pool on GPU...")
+            if compute_cherenkov:
+                print(f"      Computing Cherenkov pool on GPU...")
         t1 = time.time()
-        self.calculate_cherenkov_pool()
-        if verbose:
+        if compute_cherenkov:
+            self.calculate_cherenkov_pool(keep_on_device=keep_photons_on_device)
+        if verbose and compute_cherenkov:
             n_phot = sum(len(d.get('x_ground', [])) for d in self.cherenkov_photons_by_event.values())
             print(f"      Cherenkov pool: {n_phot:,} photons ({time.time()-t1:.1f}s)")
 
-    def calculate_cherenkov_pool(self):
+    def iter_cherenkov_events_gpu(self, *, event_chunk_size: int = 8):
+        """Stream GPU-resident Cherenkov photon dicts in bounded event chunks to avoid VRAM OOM."""
+        from sim.backend import compute_cherenkov_pool_gpu
+        if not self.c_segs_start:
+            return
+
+        starts = torch.cat(self.c_segs_start, dim=0)
+        ends = torch.cat(self.c_segs_end, dim=0)
+        ps = torch.cat(self.c_segs_p, dim=0)
+        Es = torch.cat(self.c_segs_E, dim=0)
+        evts = torch.cat(self.c_segs_event_id, dim=0).to(torch.int64)
+        if self.c_segs_mass and sum(m.numel() for m in self.c_segs_mass) == Es.numel():
+            masses = torch.cat(self.c_segs_mass, dim=0)
+        else:
+            masses = torch.full_like(Es, M_ELECTRON_GEV)
+
+        ppp_list = []
+        for i in range(self.batch_size):
+            E0 = self.primary_energies[i] if i < len(self.primary_energies) else 1000.0
+            if E0 <= 100.0:
+                ppp_list.append(5.0)
+            elif E0 <= 500.0:
+                ppp_list.append(10.0)
+            elif E0 <= 5000.0:
+                ppp_list.append(25.0)
+            else:
+                ppp_list.append(50.0)
+        ppp_by_event = torch.tensor(ppp_list, dtype=torch.float64, device=starts.device)
+        seg_ppp = ppp_by_event[evts]
+
+        field_keys = ('x_emit', 'y_emit', 'z_emit', 'x_ground', 'y_ground', 'weight')
+        step_sz = max(1, int(event_chunk_size))
+        for start_ev in range(0, self.batch_size, step_sz):
+            end_ev = min(start_ev + step_sz, self.batch_size)
+            n_sub = end_ev - start_ev
+            mask = (evts >= start_ev) & (evts < end_ev)
+            if not bool(mask.any()):
+                continue
+
+            sub_evts = (evts[mask] - start_ev).to(torch.int32)
+            pool = compute_cherenkov_pool_gpu(
+                starts[mask, 0], starts[mask, 1], starts[mask, 2],
+                ends[mask, 0], ends[mask, 1], ends[mask, 2],
+                ps[mask, 0], ps[mask, 1], ps[mask, 2],
+                Es[mask], self.photon_yield_factor,
+                seg_event_id=sub_evts,
+                target_photons_per_packet=seg_ppp[mask],
+                z_obs=self.z_obs,
+                seg_mass_gev=masses[mask],
+                device=self.device,
+                return_tensors=True,
+            )
+            if len(pool.get('x_ground', [])) == 0:
+                continue
+
+            ev_id = pool['event_id'].to(torch.int64)
+            order = torch.argsort(ev_id, stable=True)
+            counts = torch.bincount(ev_id[order], minlength=n_sub).cpu().tolist()
+            sorted_fields = {k: pool[k][order] for k in field_keys}
+            z_g = pool.get('z_ground', None)
+            del pool, order, ev_id
+
+            offset = 0
+            for local_i, cnt in enumerate(counts):
+                if cnt > 0:
+                    entry = {k: sorted_fields[k][offset:offset + cnt] for k in field_keys}
+                    if z_g is not None:
+                        entry['z_ground'] = z_g
+                    yield start_ev + local_i, entry
+                    offset += cnt
+            del sorted_fields
+
+    def calculate_cherenkov_pool(self, *, keep_on_device: bool = False):
         from sim.backend import compute_cherenkov_pool_gpu
         if not self.c_segs_start:
             return
@@ -883,7 +957,52 @@ class ShowerSimulation:
         else:
             masses = torch.full_like(Es, M_ELECTRON_GEV)
 
-        # Ray trace per event to avoid mixing photons
+        if keep_on_device and self.device.type == 'cuda':
+            ppp_list = []
+            for i in range(self.batch_size):
+                E0 = self.primary_energies[i] if i < len(self.primary_energies) else 1000.0
+                if E0 <= 100.0:
+                    ppp_list.append(5.0)
+                elif E0 <= 500.0:
+                    ppp_list.append(10.0)
+                elif E0 <= 5000.0:
+                    ppp_list.append(25.0)
+                else:
+                    ppp_list.append(50.0)
+            ppp_by_event = torch.tensor(ppp_list, dtype=torch.float64, device=starts.device)
+            seg_ppp = ppp_by_event[evts.to(torch.int64)]
+
+            pool = compute_cherenkov_pool_gpu(
+                starts[:, 0], starts[:, 1], starts[:, 2],
+                ends[:, 0], ends[:, 1], ends[:, 2],
+                ps[:, 0], ps[:, 1], ps[:, 2],
+                Es, self.photon_yield_factor,
+                seg_event_id=evts,
+                target_photons_per_packet=seg_ppp,
+                z_obs=self.z_obs,
+                seg_mass_gev=masses,
+                device=self.device,
+                return_tensors=True,
+            )
+
+            field_keys = ('x_emit', 'y_emit', 'z_emit', 'x_ground', 'y_ground', 'weight')
+            if len(pool.get('x_ground', [])) == 0:
+                return
+            ev_id = pool['event_id'].to(torch.int64)
+            order = torch.argsort(ev_id, stable=True)
+            counts = torch.bincount(ev_id[order], minlength=self.batch_size).cpu().tolist()
+            sorted_fields = {k: pool[k][order] for k in field_keys}
+            offset = 0
+            for i, cnt in enumerate(counts):
+                if cnt > 0:
+                    entry = {k: sorted_fields[k][offset:offset + cnt] for k in field_keys}
+                    if 'z_ground' in pool:
+                        entry['z_ground'] = pool['z_ground']
+                    self.cherenkov_photons_by_event[i] = entry
+                    offset += cnt
+            return
+
+        # Per-event NumPy path (default for backward compatibility)
         for i in range(self.batch_size):
             mask = (evts == i)
             if not mask.any():
@@ -920,7 +1039,14 @@ class ShowerSimulation:
         if len(photons.get('x_ground', [])) == 0:
             return pd.DataFrame(columns=['x', 'y'])
 
-        n_tot = len(photons['x_ground'])
+        xg = photons['x_ground']
+        yg = photons['y_ground']
+        if isinstance(xg, torch.Tensor):
+            xg = xg.detach().cpu().numpy()
+        if isinstance(yg, torch.Tensor):
+            yg = yg.detach().cpu().numpy()
+
+        n_tot = len(xg)
         max_plot = 10000
         if n_tot > max_plot:
             indices = np.random.choice(n_tot, max_plot, replace=False)
@@ -928,8 +1054,8 @@ class ShowerSimulation:
             indices = np.arange(n_tot)
 
         data = {
-            'x': photons['x_ground'][indices],
-            'y': photons['y_ground'][indices],
+            'x': xg[indices],
+            'y': yg[indices],
         }
         return pd.DataFrame(data)
 

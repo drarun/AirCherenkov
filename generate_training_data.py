@@ -11,7 +11,7 @@ from tqdm import tqdm
 sys.path.insert(0, 'src')
 from sim.shower import ShowerSimulation
 from sim.telescope import TelescopeArray
-from sim.trigger import CameraTrigger, evaluate_array_trigger
+from sim.trigger import CameraTrigger, evaluate_array_trigger, evaluate_array_trigger_gpu
 
 import argparse
 from sim.provenance import (
@@ -194,8 +194,8 @@ def generate_training_data(
             "append": bool(append),
             "chunk_start": session_start_chunk,
             "chunk_end": last_chunk_idx,
-            "target_gammas_session": int(num_gammas) if append else max(0, int(target_gammas) - gammas_saved + session_gammas_saved),
-            "target_hadrons_session": int(num_hadrons) if append else max(0, int(target_hadrons) - hadrons_saved + session_hadrons_saved),
+            "target_gammas_session": int(num_gammas) if append else max(0, int(target_gammas) - gammas_saved),
+            "target_hadrons_session": int(num_hadrons) if append else max(0, int(target_hadrons) - hadrons_saved),
             "gammas_thrown_session": gammas_thrown - session_gammas_thrown_start,
             "hadrons_thrown_session": hadrons_thrown - session_hadrons_thrown_start,
             "gammas_saved_session": session_gammas_saved,
@@ -354,11 +354,23 @@ def generate_training_data(
                     x_init=x_init_batch, y_init=y_init_batch,
                     px_init=px_batch, py_init=py_batch, pz_init=pz_batch
                 )
-                sim.run(max_generations=400, verbose=False)
+                use_gpu_fast = sim.device.type == 'cuda'
+                sim.run(
+                    max_generations=400,
+                    verbose=False,
+                    compute_cherenkov=not use_gpu_fast,
+                )
 
             passed_trigger_count_in_batch = 0
-            for i in range(current_batch_size):
-                photons = sim.cherenkov_photons_by_event.get(i, {})
+            event_iter = (
+                sim.iter_cherenkov_events_gpu(event_chunk_size=8)
+                if use_gpu_fast
+                else (
+                    (idx, sim.cherenkov_photons_by_event.get(idx, {}))
+                    for idx in range(current_batch_size)
+                )
+            )
+            for i, photons in event_iter:
                 if len(photons.get('x_ground', [])) == 0:
                     continue
 
@@ -373,30 +385,48 @@ def generate_training_data(
                     tel.y_tel -= iy
 
                 with torch.inference_mode():
-                    img_outputs = array.ray_trace(
-                        photons,
-                        pointing_zenith=zenith_deg,
-                        pointing_azimuth=azimuth_deg + 180.0,
-                        shower_start_altitude=z_starts[i]
-                    )
+                    if use_gpu_fast:
+                        traces_gpu, gains_gpu = array.ray_trace_fast_gpu(
+                            photons,
+                            pointing_zenith=zenith_deg,
+                            pointing_azimuth=azimuth_deg + 180.0,
+                            shower_start_altitude=z_starts[i]
+                        )
+                    else:
+                        img_outputs = array.ray_trace(
+                            photons,
+                            pointing_zenith=zenith_deg,
+                            pointing_azimuth=azimuth_deg + 180.0,
+                            shower_start_altitude=z_starts[i]
+                        )
 
                 for tel in array.telescopes:
                     tel.x_tel += ix
                     tel.y_tel += iy
 
                 # Hardware Trigger: At least 2 telescopes with connected 3-pixel coincidence (> 5.5 PE within 5 ns)
-                passed, trigger_count = evaluate_array_trigger(
-                    img_outputs,
-                    cam,
-                    threshold_pe=5.5,
-                    min_pixels=3,
-                    min_telescopes=2,
-                    bin_width_ns=array.telescopes[0].fadc_config.bin_width_ns,
-                    low_gain_factor=array.telescopes[0].fadc_config.low_gain_factor,
-                    camera_trigger=cam_trigger,
-                    pattern_mode="connected",
-                    cfd_fraction=0.4,
-                )
+                if use_gpu_fast:
+                    passed, trigger_count = evaluate_array_trigger_gpu(
+                        traces_gpu,
+                        gains_gpu,
+                        cam_trigger,
+                        min_telescopes=2,
+                        bin_width_ns=array.telescopes[0].fadc_config.bin_width_ns,
+                        low_gain_factor=array.telescopes[0].fadc_config.low_gain_factor,
+                    )
+                else:
+                    passed, trigger_count = evaluate_array_trigger(
+                        img_outputs,
+                        cam,
+                        threshold_pe=5.5,
+                        min_pixels=3,
+                        min_telescopes=2,
+                        bin_width_ns=array.telescopes[0].fadc_config.bin_width_ns,
+                        low_gain_factor=array.telescopes[0].fadc_config.low_gain_factor,
+                        camera_trigger=cam_trigger,
+                        pattern_mode="connected",
+                        cfd_fraction=0.4,
+                    )
 
                 if passed:
                     passed_trigger_count_in_batch += 1
@@ -409,12 +439,16 @@ def generate_training_data(
                         hadrons_needed = max(0, hadrons_needed - 1)
                         session_hadrons_saved += 1
                         chunk_hadrons_saved += 1
-                    traces = [trace for trace, gain in img_outputs]
-                    gains = [gain for trace, gain in img_outputs]
+                    if use_gpu_fast:
+                        traces_np = traces_gpu.detach().cpu().numpy().astype(np.float32, copy=False)
+                        gains_np = gains_gpu.detach().cpu().numpy().astype(np.float32, copy=False)
+                    else:
+                        traces_np = np.array([trace for trace, gain in img_outputs], dtype=np.float32)
+                        gains_np = np.array([gain for trace, gain in img_outputs], dtype=np.float32)
 
                     current_chunk.append({
-                        'fadc_traces': np.array(traces, dtype=np.float32),
-                        'gain_flags': np.array(gains, dtype=np.float32),
+                        'fadc_traces': traces_np,
+                        'gain_flags': gains_np,
                         'energy': energies[i],
                         'label': 1 if pids[i] == 'gamma' else 0,
                         'impact_x': ix,

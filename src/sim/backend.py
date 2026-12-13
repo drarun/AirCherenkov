@@ -118,7 +118,8 @@ def compute_cherenkov_pool_gpu(seg_x1, seg_y1, seg_z1,
                                 target_photons_per_packet=1.0,
                                 max_packets_per_segment=None,
                                 device='auto', generator=None,
-                                z_obs=0.0, seg_mass_gev=None):
+                                z_obs=0.0, seg_mass_gev=None,
+                                *, return_tensors=False):
     """Generate weighted Cherenkov photon packets and trace them to ground.
 
     The five historical position arrays are retained.  ``weight`` gives the
@@ -139,8 +140,15 @@ def compute_cherenkov_pool_gpu(seg_x1, seg_y1, seg_z1,
     """
     if not np.isfinite(photon_yield_factor) or photon_yield_factor < 0:
         raise ValueError("photon_yield_factor must be finite and non-negative")
-    if not np.isfinite(target_photons_per_packet) or target_photons_per_packet <= 0:
-        raise ValueError("target_photons_per_packet must be finite and greater than zero")
+    if isinstance(target_photons_per_packet, (int, float, np.number)) or (
+        not isinstance(target_photons_per_packet, (torch.Tensor, np.ndarray, list, tuple))
+        and np.ndim(target_photons_per_packet) == 0
+    ):
+        if not np.isfinite(target_photons_per_packet) or float(target_photons_per_packet) <= 0:
+            raise ValueError("target_photons_per_packet must be finite and greater than zero")
+        ppp_arg = float(target_photons_per_packet)
+    else:
+        ppp_arg = target_photons_per_packet
     if (
         isinstance(z_obs, bool)
         or np.ndim(z_obs) != 0
@@ -166,8 +174,9 @@ def compute_cherenkov_pool_gpu(seg_x1, seg_y1, seg_z1,
             seg_px, seg_py, seg_pz,
             seg_energy, photon_yield_factor,
             int(packet_cap), seg_event_id,
-            float(target_photons_per_packet), resolved_device, generator,
+            ppp_arg, resolved_device, generator,
             z_obs, seg_mass_gev,
+            return_tensors=return_tensors,
         )
 
     return _cherenkov_packets_numpy(
@@ -176,7 +185,7 @@ def compute_cherenkov_pool_gpu(seg_x1, seg_y1, seg_z1,
         seg_px, seg_py, seg_pz,
         seg_energy, photon_yield_factor,
         int(packet_cap), seg_event_id,
-        float(target_photons_per_packet), generator,
+        ppp_arg, generator,
         z_obs, seg_mass_gev,
     )
 
@@ -184,7 +193,17 @@ def compute_cherenkov_pool_gpu(seg_x1, seg_y1, seg_z1,
 _PHOTON_POSITION_KEYS = ('x_emit', 'y_emit', 'z_emit', 'x_ground', 'y_ground')
 
 
-def _empty_photon_packets(include_event_id=False, z_obs=0.0):
+def _empty_photon_packets(include_event_id=False, z_obs=0.0, *, device=None):
+    if device is not None and HAS_TORCH:
+        result = {
+            key: torch.empty(0, dtype=torch.float32, device=device)
+            for key in (*_PHOTON_POSITION_KEYS, 'weight')
+        }
+        if include_event_id:
+            result['event_id'] = torch.empty(0, dtype=torch.int32, device=device)
+        if float(z_obs) > 0.0:
+            result['z_ground'] = float(z_obs)
+        return result
     result = {
         key: np.empty(0, dtype=np.float32)
         for key in (*_PHOTON_POSITION_KEYS, 'weight')
@@ -284,7 +303,7 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
                                seg_energy, photon_yield_factor,
                                max_packets_per_segment, seg_event_id,
                                target_photons_per_packet, device, generator,
-                               z_obs, seg_mass_gev):
+                               z_obs, seg_mass_gev, *, return_tensors=False):
     dtype = torch.float32
     _validate_generator(generator, device)
 
@@ -302,8 +321,20 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
     n_segments = tensors[0].numel()
     include_event_id = seg_event_id is not None
     mass_gev64 = _resolve_seg_mass_torch(seg_mass_gev, n_segments, device)
+    empty_device = device if return_tensors else None
     if n_segments == 0:
-        return _empty_photon_packets(include_event_id, z_obs)
+        return _empty_photon_packets(include_event_id, z_obs, device=empty_device)
+
+    if isinstance(target_photons_per_packet, (int, float)):
+        ppp_tensor = None
+        ppp_scalar = float(target_photons_per_packet)
+    else:
+        ppp_tensor = torch.as_tensor(target_photons_per_packet, dtype=torch.float64, device=device).reshape(-1)
+        if ppp_tensor.numel() != n_segments:
+            raise ValueError("target_photons_per_packet must be a positive scalar or match segment length")
+        if not bool(torch.all(torch.isfinite(ppp_tensor))) or bool(torch.any(ppp_tensor <= 0.0)):
+            raise ValueError("target_photons_per_packet must contain finite values > 0")
+        ppp_scalar = None
 
     if include_event_id:
         event_ids = torch.as_tensor(
@@ -356,7 +387,7 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
         & (estimated_yield > 0)
     )
     if not bool(torch.any(candidate)):
-        return _empty_photon_packets(include_event_id, z_obs)
+        return _empty_photon_packets(include_event_id, z_obs, device=empty_device)
 
     x1 = x1[candidate]
     y1 = y1[candidate]
@@ -374,13 +405,14 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
     if event_ids is not None:
         event_ids = event_ids[candidate]
 
+    ppp_denom = ppp_tensor[candidate] if ppp_tensor is not None else ppp_scalar
     packet_counts = torch.ceil(
-        estimated_yield / target_photons_per_packet
+        estimated_yield / ppp_denom
     ).clamp(min=1, max=max_packets_per_segment).to(torch.int64)
     cumulative = torch.cumsum(packet_counts, dim=0)
     total_packets = int(cumulative[-1].item())
     if total_packets == 0:
-        return _empty_photon_packets(include_event_id)
+        return _empty_photon_packets(include_event_id, z_obs, device=empty_device)
 
     packet_limit = _packet_chunk_limit(device)
     packet_chunks = []
@@ -503,16 +535,33 @@ def _cherenkov_packets_torch(seg_x1, seg_y1, seg_z1,
             packet_values = torch.stack(
                 (xe, ye, ze, x_ground, y_ground, packet_weight), dim=1
             )[reaches_ground]
-            packet_chunks.append(packet_values.cpu().numpy())
-            if event_ids is not None:
-                chunk_events = event_ids[segment_start:segment_end][local_segment]
-                event_chunks.append(chunk_events[reaches_ground].cpu().numpy())
+            if return_tensors:
+                packet_chunks.append(packet_values)
+                if event_ids is not None:
+                    chunk_events = event_ids[segment_start:segment_end][local_segment]
+                    event_chunks.append(chunk_events[reaches_ground])
+            else:
+                packet_chunks.append(packet_values.cpu().numpy())
+                if event_ids is not None:
+                    chunk_events = event_ids[segment_start:segment_end][local_segment]
+                    event_chunks.append(chunk_events[reaches_ground].cpu().numpy())
 
             segment_start = segment_end
             base_packets = int(cumulative[segment_end - 1].item())
 
     if not packet_chunks:
-        return _empty_photon_packets(include_event_id, z_obs)
+        return _empty_photon_packets(include_event_id, z_obs, device=empty_device)
+    if return_tensors:
+        packed = torch.cat(packet_chunks, dim=0).to(torch.float32)
+        result = {
+            key: packed[:, column]
+            for column, key in enumerate((*_PHOTON_POSITION_KEYS, 'weight'))
+        }
+        if include_event_id:
+            result['event_id'] = torch.cat(event_chunks, dim=0).to(torch.int32)
+        if z_obs > 0.0:
+            result['z_ground'] = float(z_obs)
+        return result
     packed = np.concatenate(packet_chunks, axis=0).astype(np.float32, copy=False)
     result = {
         key: packed[:, column]
@@ -584,8 +633,18 @@ def _cherenkov_packets_numpy(seg_x1, seg_y1, seg_z1,
             raise ValueError("seg_event_id must have the same length as segment arrays")
         events = events[valid]
 
+    if isinstance(target_photons_per_packet, (int, float)):
+        ppp_denom = float(target_photons_per_packet)
+    else:
+        ppp_arr = np.asarray(target_photons_per_packet, dtype=np.float64).reshape(-1)
+        if len(ppp_arr) != len(valid):
+            raise ValueError("target_photons_per_packet must be a positive scalar or match segment length")
+        if not np.all(np.isfinite(ppp_arr)) or np.any(ppp_arr <= 0.0):
+            raise ValueError("target_photons_per_packet must contain finite values > 0")
+        ppp_denom = ppp_arr[valid]
+
     counts = np.clip(
-        np.ceil(estimated / target_photons_per_packet), 1, max_packets_per_segment
+        np.ceil(estimated / ppp_denom), 1, max_packets_per_segment
     ).astype(np.int64)
     segment_index = np.repeat(np.arange(len(counts)), counts)
     offsets = np.cumsum(counts) - counts
@@ -656,6 +715,10 @@ def _cherenkov_packets_numpy(seg_x1, seg_y1, seg_z1,
 
 # ── Ray-tracing computation (GPU-accelerated pixel lookup) ────────────────────
 
+_CAMERA_AXIAL_CACHE = {}
+_CAMERA_LOOKUP_CACHE = {}
+
+
 def _camera_axial_coordinates(pixel_x, pixel_y, pixel_size):
     """Recover integer axial coordinates from the camera's pixel centers."""
     if pixel_size <= 0:
@@ -663,6 +726,11 @@ def _camera_axial_coordinates(pixel_x, pixel_y, pixel_size):
 
     pixel_x = np.asarray(pixel_x, dtype=np.float64)
     pixel_y = np.asarray(pixel_y, dtype=np.float64)
+    cache_key = (float(pixel_size), pixel_x.shape, pixel_x.tobytes(), pixel_y.tobytes())
+    cached = _CAMERA_AXIAL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     height = np.sqrt(3.0) / 2.0 * pixel_size
 
     axial_r = np.rint(pixel_y / height).astype(np.int64)
@@ -680,7 +748,11 @@ def _camera_axial_coordinates(pixel_x, pixel_y, pixel_size):
     n_rings = int(np.max(np.abs(np.concatenate([
         axial_q, axial_r, axial_q + axial_r,
     ])))) if len(axial_q) else 0
-    return axial_q, axial_r, n_rings
+    result = (axial_q, axial_r, n_rings)
+    if len(_CAMERA_AXIAL_CACHE) >= 16:
+        _CAMERA_AXIAL_CACHE.clear()
+    _CAMERA_AXIAL_CACHE[cache_key] = result
+    return result
 
 
 def ray_trace_gpu(cherenkov_photons, pixel_x, pixel_y, pixel_size,
@@ -736,7 +808,8 @@ def ray_trace_array(cherenkov_photons, pixel_x, pixel_y, pixel_size,
                     pedestal_std=0.5, saturation_limit=250.0,
                     low_gain_factor=10.0, shower_start_altitude=20000.0,
                     ac_coupled=False, spe_sigma=0.0, l3_pointing_sync=False,
-                    device='auto', generator=None):
+                    device='auto', generator=None,
+                    return_tensors=False, trusted_photons=False):
     """Trace a photon pool through several telescopes sharing one camera.
 
     Telescope parameters may be scalars or one-dimensional arrays; scalar
@@ -797,7 +870,10 @@ def ray_trace_array(cherenkov_photons, pixel_x, pixel_y, pixel_size,
             float(pointing_zenith), float(pointing_azimuth),
             bool(ac_coupled), float(spe_sigma), bool(l3_pointing_sync),
             resolved_device, generator,
+            trusted_photons=bool(trusted_photons),
         )
+    if return_tensors:
+        return traces, gain_flags
     return (
         traces.detach().cpu().numpy().astype(np.float32, copy=False),
         gain_flags.detach().cpu().numpy().astype(np.float32, copy=False),
@@ -904,7 +980,7 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
                           low_gain_factor, shower_start_altitude,
                           pointing_zenith, pointing_azimuth,
                           ac_coupled, spe_sigma, l3_pointing_sync,
-                          device, generator):
+                          device, generator, *, trusted_photons=False):
     """Shared CPU/CUDA geometry, timing, noise, and gain implementation."""
     n_telescopes = telescope['telescope_x'].numel()
     n_pixels = len(pixel_q)
@@ -914,14 +990,20 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
     )
 
     grid_size = 2 * n_rings + 1
-    lookup = torch.full(
-        (grid_size, grid_size), -1, dtype=torch.int64, device=device
-    )
-    pixel_q_t = torch.as_tensor(pixel_q + n_rings, dtype=torch.int64, device=device)
-    pixel_r_t = torch.as_tensor(pixel_r + n_rings, dtype=torch.int64, device=device)
-    lookup[pixel_q_t, pixel_r_t] = torch.arange(
-        n_pixels, dtype=torch.int64, device=device
-    )
+    lookup_key = (n_rings, n_pixels, pixel_q.tobytes(), pixel_r.tobytes(), str(device))
+    lookup = _CAMERA_LOOKUP_CACHE.get(lookup_key)
+    if lookup is None:
+        lookup = torch.full(
+            (grid_size, grid_size), -1, dtype=torch.int64, device=device
+        )
+        pixel_q_t = torch.as_tensor(pixel_q + n_rings, dtype=torch.int64, device=device)
+        pixel_r_t = torch.as_tensor(pixel_r + n_rings, dtype=torch.int64, device=device)
+        lookup[pixel_q_t, pixel_r_t] = torch.arange(
+            n_pixels, dtype=torch.int64, device=device
+        )
+        if len(_CAMERA_LOOKUP_CACHE) >= 16:
+            _CAMERA_LOOKUP_CACHE.clear()
+        _CAMERA_LOOKUP_CACHE[lookup_key] = lookup
 
     if 'x_ground' not in cherenkov_photons:
         raise KeyError("cherenkov_photons is missing required key 'x_ground'")
@@ -938,13 +1020,14 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
         xg = _photon_tensor(cherenkov_photons, 'x_ground', n_packets, device)
         yg = _photon_tensor(cherenkov_photons, 'y_ground', n_packets, device)
         zg = _photon_tensor(cherenkov_photons, 'z_ground', n_packets, device, default=0.0)
-        if bool(torch.any(~torch.isfinite(zg))):
-            raise ValueError("Photon z_ground must be finite")
         weights = _photon_tensor(
             cherenkov_photons, 'weight', n_packets, device, default=1.0
         )
-        if bool(torch.any(~torch.isfinite(weights))) or bool(torch.any(weights < 0)):
-            raise ValueError("Photon weights must be finite and non-negative")
+        if not trusted_photons:
+            if bool(torch.any(~torch.isfinite(zg))):
+                raise ValueError("Photon z_ground must be finite")
+            if bool(torch.any(~torch.isfinite(weights))) or bool(torch.any(weights < 0)):
+                raise ValueError("Photon weights must be finite and non-negative")
 
         theta_rad = math.radians(float(pointing_zenith))
         phi_rad = math.radians(float(pointing_azimuth))
@@ -979,8 +1062,11 @@ def _ray_trace_torch_core(cherenkov_photons, pixel_q, pixel_r, n_rings,
             slant_distance = xe * sx + ye * sy + (ze - packet_start_altitude) * sz
             emission_time = slant_distance / 0.299792458
 
-        pair_limit = _ray_pair_chunk_limit(device)
-        packet_chunk_size = max(1, pair_limit // n_telescopes)
+        if n_packets * n_telescopes <= 1_000_000:
+            packet_chunk_size = max(1, n_packets)
+        else:
+            pair_limit = _ray_pair_chunk_limit(device)
+            packet_chunk_size = max(1, pair_limit // n_telescopes)
         height = np.sqrt(3.0) * 0.5 * pixel_size
         has_optical_psf = bool(
             torch.any(telescope['optical_psf_deg'] > 0)
