@@ -1,6 +1,7 @@
 """
 run_phase4_closure.py -- Leak-free Phase 4 evaluation, IRFs, 50-trial MC closure,
-and Crab Sky Map / SED for the v3.0 AirCherenkov dataset.
+and Crab Sky Map / SED for the v3.0 AirCherenkov dataset using a unified
+pure theta-squared point-source selection benchmarked against Madhavan (2013).
 """
 
 from __future__ import annotations
@@ -43,22 +44,23 @@ from analysis.spectral_fit import (
     _stratified_class_split,
     compute_forward_folded_sed,
     fit_spectrum,
-    log_parabola_flux,
     power_law_flux,
     run_mc_closure_test,
 )
 from gui.skymap import compute_skymap_and_significance
+from recon.energy_calibration import EnergyCalibrator
 from recon.gnn import SpatiotemporalGNN
 
 
-VERITAS_6BANDS = [
-    ("0.02-0.15", 20.0, 150.0),
-    ("0.15-0.30", 150.0, 300.0),
-    ("0.30-0.60", 300.0, 600.0),
-    ("0.60-1.20", 600.0, 1200.0),
-    ("1.20-2.50", 1200.0, 2500.0),
-    ("2.50-30.0", 2500.0, 30000.0),
-]
+# VERITAS 4-telescope lookup-table baseline (Madhavan 2013, Section 4.9.1 & Fig. 4.18)
+VERITAS_BASELINE_E_TEV = np.array([0.16, 0.25, 0.50, 1.00, 2.50, 6.00, 15.00], dtype=np.float64)
+VERITAS_BASELINE_RES_PCT = np.array([32.0, 25.0, 20.0, 17.0, 16.0, 16.5, 17.5], dtype=np.float64)
+VERITAS_BASELINE_BIAS_PCT = np.array([+12.0, +3.0, -2.0, -1.0, +2.0, +4.0, +5.0], dtype=np.float64)
+
+
+def _baseline_7bin_edges_gev() -> np.ndarray:
+    mids = np.sqrt(VERITAS_BASELINE_E_TEV[:-1] * VERITAS_BASELINE_E_TEV[1:]) * 1000.0
+    return np.concatenate([[100.0], mids, [30000.0]])
 
 
 def _git_provenance() -> dict:
@@ -93,15 +95,17 @@ def _run_gnn_on_indices(dataset, indices, model, calibrator, device, batch_size=
                 np.exp(0.5 * np.clip(logvar_out.view(-1).float().cpu().numpy(), -10.0, 4.0))
             )
 
-    te_log = np.concatenate(te_l)
-    pe_raw_log = np.concatenate(pe_l)
+    te_log = np.concatenate(te_l).astype(np.float64)
+    pe_raw_log = np.concatenate(pe_l).astype(np.float64)
     pe_cal_log = (
         np.asarray(calibrator.predict(pe_raw_log), dtype=np.float64)
         if calibrator is not None and getattr(calibrator, "is_fitted", False)
-        else pe_raw_log.astype(np.float64)
+        else pe_raw_log
     )
     return {
-        "true_e_gev": 10.0 ** te_log.astype(np.float64),
+        "true_e_log": te_log,
+        "reco_e_raw_log": pe_raw_log,
+        "true_e_gev": 10.0 ** te_log,
         "reco_e_gev": 10.0 ** pe_cal_log,
         "true_class": np.concatenate(tc_l).astype(np.float64),
         "pred_score": np.concatenate(pc_l).astype(np.float64),
@@ -109,45 +113,34 @@ def _run_gnn_on_indices(dataset, indices, model, calibrator, device, batch_size=
     }
 
 
-def _extract_containment_metadata(dataset, indices, n_pix=469):
-    n = len(indices)
-    reco_r_m = np.zeros(n, dtype=np.float64)
-    loss1 = np.zeros(n, dtype=np.float64)
-    size_2nd = np.zeros(n, dtype=np.float64)
-    n_tel = np.zeros(n, dtype=np.int64)
-
-    for k, idx in enumerate(indices):
-        x = dataset[int(idx)].x.float()
-        nt = max(1, x.shape[0] // n_pix)
-        n_tel[k] = nt
-        reco_r_m[k] = float(x[:, 36].mean().item() * 200.0)
-        loss1[k] = float(x[:, 32].mean().item())
-        tel_sizes = []
-        for t in range(nt):
-            log_sz = float(x[t * n_pix, 24].item())
-            tel_sizes.append(10.0 ** log_sz)
-        tel_sizes.sort(reverse=True)
-        size_2nd[k] = tel_sizes[1] if len(tel_sizes) >= 2 else (tel_sizes[0] if tel_sizes else 0.0)
-    return {
-        "reco_r_m": reco_r_m,
-        "loss1": loss1,
-        "size_2nd": size_2nd,
-        "n_tel": n_tel,
-    }
-
-
-def _compute_band_metrics(true_e, reco_e, th2_deg2, core_err_m, mask):
+def _compute_7bin_metrics(true_e, reco_e, th2_deg2, core_err_m, mask, n_boot=200):
     te = true_e[mask]
     re = reco_e[mask]
     th2 = th2_deg2[mask]
     ce = core_err_m[mask]
+    rng = np.random.default_rng(42)
 
     def _summarize(sel):
-        if int(np.sum(sel)) < 5:
-            return {"n": int(np.sum(sel)), "res68": None, "bias": None, "theta68_deg": None, "core_rms_m": None}
+        n_sel = int(np.sum(sel))
+        if n_sel < 5:
+            return {
+                "n": n_sel,
+                "res68": None,
+                "res68_err": None,
+                "bias": None,
+                "bias_err": None,
+                "theta68_deg": None,
+                "core_rms_m": None,
+            }
         ferr = (re[sel] - te[sel]) / np.clip(te[sel], 1e-6, None)
         res68 = 0.5 * (float(np.percentile(ferr, 84)) - float(np.percentile(ferr, 16)))
         bias = float(np.median(ferr))
+
+        idx_b = rng.integers(0, n_sel, size=(n_boot, n_sel))
+        samples = ferr[idx_b]
+        res_b = 0.5 * (np.percentile(samples, 84, axis=1) - np.percentile(samples, 16, axis=1))
+        bias_b = np.median(samples, axis=1)
+
         th_ok = th2[sel]
         th_ok = th_ok[np.isfinite(th_ok) & (th_ok < 25.0)]
         th68 = float(np.sqrt(np.percentile(th_ok, 68))) if len(th_ok) >= 5 else None
@@ -155,26 +148,42 @@ def _compute_band_metrics(true_e, reco_e, th2_deg2, core_err_m, mask):
         c_ok = c_ok[np.isfinite(c_ok)]
         c_rms = float(np.sqrt(np.mean(c_ok ** 2))) if len(c_ok) >= 5 else None
         return {
-            "n": int(np.sum(sel)),
+            "n": n_sel,
             "res68": res68,
+            "res68_err": float(np.std(res_b)),
             "bias": bias,
+            "bias_err": float(np.std(bias_b)),
             "theta68_deg": th68,
             "core_rms_m": c_rms,
         }
 
-    overall = _summarize(np.ones(len(te), dtype=bool))
+    edges_gev = _baseline_7bin_edges_gev()
+    overall_all = _summarize(np.ones(len(te), dtype=bool))
+    overall_100 = _summarize((te >= edges_gev[0]) & (te <= edges_gev[-1]))
+
     bands = []
-    for label, e_lo, e_hi in VERITAS_6BANDS:
-        bm = (te >= e_lo) & (te < e_hi if e_hi < 30000.0 else te <= e_hi)
+    for i in range(len(VERITAS_BASELINE_E_TEV)):
+        e_lo, e_hi = float(edges_gev[i]), float(edges_gev[i + 1])
+        bm = (te >= e_lo) & (te < e_hi if i < len(VERITAS_BASELINE_E_TEV) - 1 else te <= e_hi)
         s = _summarize(bm)
-        s["band_tev"] = label
-        s["e_center_tev"] = float(np.sqrt(e_lo * e_hi) / 1000.0)
+        s["e_center_tev"] = float(VERITAS_BASELINE_E_TEV[i])
+        s["e_lo_tev"] = round(e_lo / 1000.0, 4)
+        s["e_hi_tev"] = round(e_hi / 1000.0, 4)
+        s["veritas_res_pct"] = float(VERITAS_BASELINE_RES_PCT[i])
+        s["veritas_bias_pct"] = float(VERITAS_BASELINE_BIAS_PCT[i])
         bands.append(s)
-    return {"overall": overall, "bands": bands}
+    return {
+        "overall": overall_all,
+        "overall_ge_100gev": overall_100,
+        "bands": bands,
+    }
 
 
-def _plot_performance_6band(out_path, tc, pc, tau_star, auc, m_all, m_fid):
+def _plot_performance_theta2(out_path, tc, pc, tau_star, auc, m_ps, theta_cut_deg):
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    th2_cut = theta_cut_deg ** 2
+    ps_lbl = rf"AirCherenkov v3.0 ($\theta^2 \leq {th2_cut:.4f}\,\mathrm{{deg}}^2$)"
+    vb_lbl = "VERITAS Lookup-Table Baseline (Madhavan 2013)"
 
     # Panel A: ROC
     ax = axes[0, 0]
@@ -190,56 +199,56 @@ def _plot_performance_6band(out_path, tc, pc, tau_star, auc, m_all, m_fid):
     ax.legend(loc="lower right", fontsize=9)
     ax.grid(True, alpha=0.3)
 
-    # Panel B: 68% Energy Resolution
+    valid_b = [b for b in m_ps["bands"] if b["res68"] is not None]
+    e_c = np.array([b["e_center_tev"] for b in valid_b])
+    r_v3 = np.array([b["res68"] * 100.0 for b in valid_b])
+    r_err = np.array([b["res68_err"] * 100.0 for b in valid_b])
+    b_v3 = np.array([b["bias"] * 100.0 for b in valid_b])
+    b_err = np.array([b["bias_err"] * 100.0 for b in valid_b])
+    th_v3 = np.array([b["theta68_deg"] for b in valid_b])
+
+    # Panel B: 68% Energy Resolution vs Madhavan (2013)
     ax = axes[0, 1]
-    e_all = [b["e_center_tev"] for b in m_all["bands"] if b["res68"] is not None]
-    r_all = [b["res68"] * 100.0 for b in m_all["bands"] if b["res68"] is not None]
-    e_fid = [b["e_center_tev"] for b in m_fid["bands"] if b["res68"] is not None]
-    r_fid = [b["res68"] * 100.0 for b in m_fid["bands"] if b["res68"] is not None]
-    ax.plot(e_all, r_all, "o-", color="dodgerblue", lw=2, label="All GNN-selected")
-    ax.plot(e_fid, r_fid, "s-", color="seagreen", lw=2, label=r"Fiducial ($R \leq 180\,$m, loss1<0.12)")
-    eb = np.logspace(-1.5, 1.4, 60)
-    ax.plot(eb, np.sqrt(15.0 ** 2 + (10.0 / np.sqrt(eb)) ** 2), "k--", alpha=0.55, label="VERITAS benchmark")
+    ax.errorbar(e_c, r_v3, yerr=r_err, fmt="o-", color="dodgerblue", capsize=3.5, markersize=6, lw=2.2, label=ps_lbl)
+    ax.plot(VERITAS_BASELINE_E_TEV, VERITAS_BASELINE_RES_PCT, "s--", color="dimgray", markersize=5.5, lw=1.8, label=vb_lbl)
     ax.set_xscale("log")
     ax.set_xlabel("True Energy [TeV]")
     ax.set_ylabel(r"68% Energy Resolution $\sigma_{68}$ [%]")
-    ax.set_title("Energy Resolution vs True Energy")
-    ax.set_ylim(0, max(r_all + [40.0]) * 1.2)
+    ax.set_title("Energy Resolution: AirCherenkov v3.0 vs. VERITAS Baseline")
+    ax.set_ylim(0, max(float(np.max(r_v3 + r_err)), float(np.max(VERITAS_BASELINE_RES_PCT))) * 1.18)
     ax.legend(fontsize=9)
     ax.grid(True, which="both", alpha=0.3)
 
-    # Panel C: Median Energy Bias
+    # Panel C: Median Energy Bias vs Madhavan (2013)
     ax = axes[1, 0]
-    b_all = [b["bias"] * 100.0 for b in m_all["bands"] if b["bias"] is not None]
-    b_fid = [b["bias"] * 100.0 for b in m_fid["bands"] if b["bias"] is not None]
-    ax.plot(e_all, b_all, "o-", color="dodgerblue", lw=2, label="All GNN-selected")
-    ax.plot(e_fid, b_fid, "s-", color="seagreen", lw=2, label="Fiducial contained")
-    ax.axhline(0.0, color="k", ls="--", alpha=0.5)
-    ax.axhspan(-10.0, 10.0, color="gray", alpha=0.12, label=r"$\pm 10\%$ bias band")
+    ax.errorbar(e_c, b_v3, yerr=b_err, fmt="o-", color="dodgerblue", capsize=3.5, markersize=6, lw=2.2, label=ps_lbl)
+    ax.plot(VERITAS_BASELINE_E_TEV, VERITAS_BASELINE_BIAS_PCT, "s--", color="dimgray", markersize=5.5, lw=1.8, label=vb_lbl)
+    ax.axhline(0.0, color="k", ls="-", lw=0.9, alpha=0.5)
+    ax.axhspan(-10.0, 10.0, color="gray", alpha=0.10, label=r"$\pm 10\%$ bias band")
     ax.set_xscale("log")
     ax.set_xlabel("True Energy [TeV]")
     ax.set_ylabel("Median Energy Bias [%]")
-    ax.set_title("Energy Bias vs True Energy")
+    ax.set_title("Energy Bias: AirCherenkov v3.0 vs. VERITAS Baseline")
     ax.legend(fontsize=9)
     ax.grid(True, which="both", alpha=0.3)
 
     # Panel D: Angular Resolution
     ax = axes[1, 1]
-    et_all = [b["e_center_tev"] for b in m_all["bands"] if b["theta68_deg"] is not None]
-    th_all = [b["theta68_deg"] for b in m_all["bands"] if b["theta68_deg"] is not None]
-    et_fid = [b["e_center_tev"] for b in m_fid["bands"] if b["theta68_deg"] is not None]
-    th_fid = [b["theta68_deg"] for b in m_fid["bands"] if b["theta68_deg"] is not None]
-    ax.plot(et_all, th_all, "o-", color="dodgerblue", lw=2, label="All GNN-selected")
-    ax.plot(et_fid, th_fid, "s-", color="seagreen", lw=2, label="Fiducial contained")
-    ax.axhline(0.16, color="crimson", ls=":", lw=1.6, label=r"Point-source $\theta_{\rm cut} = 0.16^\circ$")
+    ax.plot(e_c, th_v3, "o-", color="dodgerblue", markersize=6, lw=2.2, label=ps_lbl)
+    ax.axhline(theta_cut_deg, color="crimson", ls=":", lw=1.6, label=rf"Point-source $\theta_{{\rm cut}} = {theta_cut_deg:.2f}^\circ$")
     ax.set_xscale("log")
     ax.set_xlabel("True Energy [TeV]")
     ax.set_ylabel(r"68% Angular Resolution $\theta_{68}$ [deg]")
-    ax.set_title("Geometric Stereo PSF vs True Energy")
+    ax.set_title("Point-Source Geometric Stereo PSF vs. True Energy")
+    ax.set_ylim(0, theta_cut_deg * 1.25)
     ax.legend(fontsize=9)
     ax.grid(True, which="both", alpha=0.3)
 
-    fig.suptitle("AirCherenkov v3.0 Held-Out Test Performance (30° Zenith, 0.5° Wobble)", fontsize=14, fontweight="bold")
+    fig.suptitle(
+        r"AirCherenkov v3.0 Point-Source Performance ($\theta^2 \leq 0.0256\,\mathrm{deg}^2$, 30° Zenith, 0.5° Wobble)",
+        fontsize=13.5,
+        fontweight="bold",
+    )
     fig.tight_layout()
     fig.savefig(out_path, dpi=240)
     plt.close(fig)
@@ -506,11 +515,10 @@ def main():
     model = SpatiotemporalGNN().to(device)
     model.load_state_dict(torch.load(args.model, map_location=device, weights_only=True))
     model.eval()
-    cal_path = os.path.splitext(args.model)[0] + "_calibrator.pt"
-    calibrator = torch.load(cal_path, map_location="cpu", weights_only=False) if os.path.isfile(cal_path) else None
 
-    print("[2/6] Calibration-only gamma/hadron cut optimization...", flush=True)
-    cal_res = _run_gnn_on_indices(ds, sm["cal_indices"], model, calibrator, device)
+    print("[2/6] Calibration-only cut optimization & theta^2-matched Stage-2 PCHIP fit...", flush=True)
+    cal_idx = np.asarray(sm["cal_indices"], dtype=np.int64)
+    cal_res = _run_gnn_on_indices(ds, cal_idx.tolist(), model, None, device)
     cal_g = cal_res["true_class"] == 1.0
     cal_h = cal_res["true_class"] == 0.0
     best_q, tau_star = -1.0, 0.50
@@ -524,17 +532,29 @@ def main():
             best_q, tau_star = q, float(tau)
     eg_ref50 = float(np.mean(cal_res["pred_score"][cal_g] >= 0.50))
     eh_ref50 = float(np.mean(cal_res["pred_score"][cal_h] >= 0.50))
-    print(f"  Calibrated tau* = {tau_star:.2f} (Q={best_q:.2f}) | ref tau=0.50: eps_g={eg_ref50:.3f}, eps_h={eh_ref50:.3f}", flush=True)
 
-    print("[3/6] Held-out Test inference & 6-band metrics...", flush=True)
+    cal_theta = np.sqrt(np.clip(sky["th2_deg2"][cal_idx], 0.0, None))
+    cal_ps_mask = cal_g & (cal_res["pred_score"] >= tau_star) & (cal_theta <= args.theta_cut)
+    fit_mask = cal_ps_mask if int(np.sum(cal_ps_mask)) >= 50 else cal_g
+    calibrator = EnergyCalibrator(method="pchip", debias_endpoints=True)
+    calibrator.fit(cal_res["reco_e_raw_log"][fit_mask], cal_res["true_e_log"][fit_mask])
+    theta2_cal_path = os.path.join(args.output_dir, "spatiotemporal_gnn_v3_theta2_calibrator.pt")
+    torch.save(calibrator, theta2_cal_path)
+    print(
+        f"  Calibrated tau* = {tau_star:.2f} (Q={best_q:.2f}) | ref tau=0.50: eps_g={eg_ref50:.3f}, eps_h={eh_ref50:.3f} | "
+        f"theta^2 calibrator fitted on {int(np.sum(fit_mask))} cal gammas",
+        flush=True,
+    )
+
+    print("[3/6] Held-out Test inference & matched 7-bin Madhavan (2013) comparison...", flush=True)
     test_idx = np.asarray(sm["test_indices"], dtype=np.int64)
     test_res = _run_gnn_on_indices(ds, test_idx.tolist(), model, calibrator, device)
-    meta = _extract_containment_metadata(ds, test_idx.tolist())
     te_gev = test_res["true_e_gev"]
     re_gev = test_res["reco_e_gev"]
     tc = test_res["true_class"]
     pc = test_res["pred_score"]
     th2_test = sky["th2_deg2"][test_idx]
+    theta_test = np.sqrt(np.clip(th2_test, 0.0, None))
     core_err_test = np.hypot(
         sky["reco_core_x_m"][test_idx] - sky["true_core_x_m"][test_idx],
         sky["reco_core_y_m"][test_idx] - sky["true_core_y_m"][test_idx],
@@ -547,24 +567,21 @@ def main():
     eps_h_star = float(np.mean(pc[h_test] >= tau_star))
     q_test_star = eps_g_star / np.sqrt(max(eps_h_star, 2e-3))
 
-    mask_all = g_test & (pc >= tau_star)
-    mask_fid = (
-        g_test
-        & (pc >= tau_star)
-        & (meta["n_tel"] >= 2)
-        & (meta["reco_r_m"] <= 180.0)
-        & (meta["loss1"] < 0.12)
-        & (meta["size_2nd"] >= 80.0)
-        & (th2_test < 0.03)
+    mask_ps = g_test & (pc >= tau_star) & (theta_test <= args.theta_cut)
+    m_ps = _compute_7bin_metrics(te_gev, re_gev, th2_test, core_err_test, mask_ps)
+    _plot_performance_theta2(
+        os.path.join(args.output_dir, "v3_performance_theta2.png"),
+        tc, pc, tau_star, auc_test, m_ps, args.theta_cut,
     )
-    m_all = _compute_band_metrics(te_gev, re_gev, th2_test, core_err_test, mask_all)
-    m_fid = _compute_band_metrics(te_gev, re_gev, th2_test, core_err_test, mask_fid)
-    _plot_performance_6band(os.path.join(args.output_dir, "v3_performance_6band.png"), tc, pc, tau_star, auc_test, m_all, m_fid)
-    print(f"  Test AUC={auc_test:.4f}, eps_g={eps_g_star:.3f}, eps_h={eps_h_star:.4f}, fiducial res68={m_fid['overall']['res68']*100:.2f}%", flush=True)
+    ov = m_ps["overall_ge_100gev"]
+    print(
+        f"  Test AUC={auc_test:.4f}, eps_g={eps_g_star:.3f}, eps_h={eps_h_star:.4f} | "
+        f"Point-source theta^2<=0.0256 (>=100 GeV, N={ov['n']}): res68={ov['res68']*100:.2f}%, bias={ov['bias']*100:+.2f}%, theta68={ov['theta68_deg']:.3f} deg",
+        flush=True,
+    )
 
     print("[4/6] Multi-session v3.0 IRFs...", flush=True)
     manifest_test = scale_manifest_for_chunks(os.path.join(args.root, "raw", "sim_manifest.json"), sm["test_chunks"])
-    theta_test = np.sqrt(np.clip(th2_test, 0.0, None))
     g_true_e = te_gev[g_test]
     g_reco_e = re_gev[g_test]
     g_sel_gnn = pc[g_test] >= tau_star
@@ -605,9 +622,12 @@ def main():
         n_trials=args.n_trials, include_irf_variance=True, resample_splits_per_trial=True, seed=142,
     )
     _plot_closure_pulls(os.path.join(args.output_dir, "v3_mc_closure_pulls.png"), cl_pl, cl_lp, CRAB_F0_VERITAS, CRAB_INDEX_VERITAS, 0.15)
-    print(f"  PL Closure: <F0>={np.mean(cl_pl['f0']):.3e}, <alpha>={np.mean(cl_pl['alpha']):.3f}, "
-          f"pull_F0=({cl_pl['pull_f0_mean']:+.2f}, {cl_pl['pull_f0_std']:.2f}), "
-          f"pull_alpha=({cl_pl['pull_alpha_mean']:+.2f}, {cl_pl['pull_alpha_std']:.2f}), dTS_med={cl_pl['delta_ts_median']:.2f}", flush=True)
+    print(
+        f"  PL Closure: <F0>={np.mean(cl_pl['f0']):.3e}, <alpha>={np.mean(cl_pl['alpha']):.3f}, "
+        f"pull_F0=({cl_pl['pull_f0_mean']:+.2f}, {cl_pl['pull_f0_std']:.2f}), "
+        f"pull_alpha=({cl_pl['pull_alpha_mean']:+.2f}, {cl_pl['pull_alpha_std']:.2f}), dTS_med={cl_pl['delta_ts_median']:.2f}",
+        flush=True,
+    )
 
     print("[6/6] Computing 10h Crab SED and 5h Crab Sky Map...", flush=True)
     rng_sed = np.random.default_rng(20261213)
@@ -621,7 +641,6 @@ def main():
     sed_pts = compute_forward_folded_sed(n_on_10h, cl_pl["aeff"], sed_fit, migration=cl_pl["migration"], n_off=n_off_10h, alpha_exp=0.2)
     _plot_crab_sed(os.path.join(args.output_dir, "v3_crab_sed.png"), sed_fit, sed_pts, cl_pl["aeff"], cl_pl["migration"], n_on_10h, n_off_10h, 0.2)
 
-    # Unbinned test-split skymaps
     sky_reflected_raw = compute_skymap_and_significance(
         sky["sky_dx_deg"][test_idx], sky["sky_dy_deg"][test_idx], tc, pc,
         gamma_cut=tau_star, theta_cut_deg=args.theta_cut, bg_method="reflected",
@@ -635,7 +654,6 @@ def main():
         wobble_offset_deg=sky["wobble_offset_deg"],
     )
 
-    # Physical 5-hour (18,000 s) Poisson Mock-Observation Crab Sky Map from obs_m0
     t_sky = 18000.0
     obs_g = obs_m0 & g_test
     obs_h = obs_m0 & h_test
@@ -648,8 +666,7 @@ def main():
 
     cam_dx_h = sky["cam_dx_deg"][test_idx][obs_h]
     cam_dy_h = sky["cam_dy_deg"][test_idx][obs_h]
-    r_cam_h = np.hypot(cam_dx_h, cam_dy_h)
-    in_cam = r_cam_h <= 1.6
+    in_cam = np.hypot(cam_dx_h, cam_dy_h) <= 1.6
     omega_cam = 2.0 * np.pi * (1.0 - np.cos(np.radians(1.6)))
     he_sky = te_gev[obs_h][in_cam]
     exp_h_sr = np.zeros_like(he_sky)
@@ -676,10 +693,7 @@ def main():
     n_h_draw = rng_sky.poisson(np.clip(w_h_sky, 0.0, None))
 
     sx_l, sy_l, wx_l, wy_l, cls_l, sc_l = [], [], [], [], [], []
-    gx0 = sky["sky_dx_deg"][test_idx][obs_g]
-    gy0 = sky["sky_dy_deg"][test_idx][obs_g]
-    gsc = pc[obs_g]
-    for dx, dy, sc_v, cnt in zip(gx0, gy0, gsc, n_g_draw):
+    for dx, dy, sc_v, cnt in zip(sky["sky_dx_deg"][test_idx][obs_g], sky["sky_dy_deg"][test_idx][obs_g], pc[obs_g], n_g_draw):
         if cnt <= 0:
             continue
         ang = rng_sky.uniform(0.0, 2.0 * np.pi, size=int(cnt))
@@ -690,10 +704,7 @@ def main():
         wx_l.append(rx); wy_l.append(ry + 0.5)
         cls_l.append(np.ones(int(cnt))); sc_l.append(np.full(int(cnt), sc_v))
 
-    hx0 = cam_dx_h[in_cam]
-    hy0 = cam_dy_h[in_cam]
-    hsc = pc[obs_h][in_cam]
-    for cx, cy, sc_v, cnt in zip(hx0, hy0, hsc, n_h_draw):
+    for cx, cy, sc_v, cnt in zip(cam_dx_h[in_cam], cam_dy_h[in_cam], pc[obs_h][in_cam], n_h_draw):
         if cnt <= 0:
             continue
         ang = rng_sky.uniform(0.0, 2.0 * np.pi, size=int(cnt))
@@ -731,17 +742,19 @@ def main():
         },
         "cut_optimization": {
             "tau_star": tau_star,
+            "theta_cut_deg": float(args.theta_cut),
+            "theta2_cut_deg2": float(args.theta_cut ** 2),
             "cal_quality_factor": best_q,
             "cal_eps_gamma_at_0p50": eg_ref50,
             "cal_eps_hadron_at_0p50": eh_ref50,
+            "cal_gammas_used_for_theta2_calibrator": int(np.sum(fit_mask)),
         },
         "test_performance": {
             "roc_auc": auc_test,
             "eps_gamma_tau_star": eps_g_star,
             "eps_hadron_tau_star": eps_h_star,
             "quality_factor_tau_star": q_test_star,
-            "all_gnn_selected": m_all,
-            "fiducial_s80": m_fid,
+            "point_source_theta2": m_ps,
         },
         "irfs": {
             "peak_aeff_trig_m2": float(np.max(aeff_trig["aeff"])),
