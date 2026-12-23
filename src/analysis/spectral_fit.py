@@ -274,7 +274,7 @@ def _barlow_beeston_nll(
     a = float(alpha_exp)
     noff = np.clip(np.asarray(n_off, dtype=np.float64), 0.0, None)
     mu = np.clip(mp.copy(), 1e-9, None)
-    for _ in range(5):
+    for _ in range(12):
         c = a * (non + noff) - (1.0 + a) * mu
         disc = np.sqrt(np.maximum(1e-30, c * c + 4.0 * a * (1.0 + a) * noff * mu))
         b_hat = np.maximum(0.0, (c + disc) / (2.0 * a * (1.0 + a)))
@@ -509,7 +509,7 @@ def fit_spectrum(
     h = np.empty(ndim, dtype=np.float64)
     for k in range(ndim):
         dist = min(x_best[k] - bounds[k][0], bounds[k][1] - x_best[k])
-        h[k] = max(min(2e-4, 0.25 * dist), 1e-7)
+        h[k] = max(min(2e-3, 0.25 * dist), 1e-5)
 
     hessian = np.zeros((ndim, ndim), dtype=np.float64)
     for i in range(ndim):
