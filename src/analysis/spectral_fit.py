@@ -262,11 +262,12 @@ def _barlow_beeston_nll(
             return float(np.sum(nll))
 
         mu = np.clip(mp.copy(), 1e-9, None)
-        for _ in range(5):
+        for _ in range(12):
             tot_m = np.clip(mu + bg, 1e-15, None)
             grad = (1.0 - non / tot_m) + (mu - mp) / v
             hess = non / (tot_m * tot_m) + 1.0 / v
-            mu = np.where(has_v, np.clip(mu - grad / np.maximum(hess, 1e-12), 1e-12, None), mp)
+            mu_cand = np.where(non > 0.0, np.maximum(0.25 * mu, mu - grad / np.maximum(hess, 1e-12)), np.maximum(1e-12, mu - grad / np.maximum(hess, 1e-12)))
+            mu = np.where(has_v, np.clip(mu_cand, 1e-12, None), mp)
         tot_m = np.clip(mu + bg, 1e-12, None)
         nll = (tot_m - _xlogy(non, tot_m)) + np.where(has_v, 0.5 * ((mu - mp) ** 2) / v, 0.0)
         return float(np.sum(nll))
@@ -287,7 +288,9 @@ def _barlow_beeston_nll(
             0.0,
         )
         hess = (non / (mu_on * mu_on)) * np.clip(1.0 + a * db_dmu, 0.0, None) + 1.0 / v
-        mu = np.where(has_v, np.clip(mu - grad / np.maximum(hess, 1e-12), 1e-12, None), mp)
+        mu_step = mu - grad / np.maximum(hess, 1e-12)
+        mu_cand = np.where(non > 0.0, np.maximum(0.25 * mu, mu_step), np.maximum(1e-12, mu_step))
+        mu = np.where(has_v, np.clip(mu_cand, 1e-12, None), mp)
 
     base = wstat_per_bin(mu, non, noff, a)
     pen = np.where(has_v, 0.5 * ((mu - mp) ** 2) / v, 0.0)
