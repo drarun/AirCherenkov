@@ -103,10 +103,14 @@ def train_networks():
                         help="Path to save the best model weights")
     parser.add_argument("--epochs", type=int, default=15,
                         help="Total number of training epochs")
+    parser.add_argument("--lr", type=float, default=3e-4,
+                        help="Initial AdamW learning rate")
     parser.add_argument("--batch_size", type=int, default=32,
                         help="Batch size for DataLoader")
     parser.add_argument("--vram_fraction", type=float, default=0.70,
                         help="Fraction of GPU VRAM to cap per-process allocation")
+    parser.add_argument("--preserve_split", action="store_true",
+                        help="Preserve existing split_manifest.json chunk assignments and split only newly added chunks 60/20/20")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from latest checkpoint if available")
     parser.add_argument("--finetune_from", type=str, default="data/spatiotemporal_gnn_v7.pt",
@@ -156,16 +160,46 @@ def train_networks():
 
     unique_chunks = np.unique(chunk_ids) if chunk_ids is not None else np.array([], dtype=np.int64)
     rng_split = np.random.default_rng(42)
+    split_manifest_path = os.path.join(args.root, "split_manifest.json")
     if len(unique_chunks) >= 5:
-        perm_chunks = rng_split.permutation(unique_chunks)
-        n_tr_c = max(1, int(0.6 * len(perm_chunks)))
-        n_cal_c = max(1, int(0.2 * len(perm_chunks)))
-        train_chunks = perm_chunks[:n_tr_c]
-        cal_chunks = perm_chunks[n_tr_c : n_tr_c + n_cal_c]
-        test_chunks = perm_chunks[n_tr_c + n_cal_c :]
-        if len(test_chunks) == 0:
-            test_chunks = cal_chunks[-1:]
-            cal_chunks = cal_chunks[:-1]
+        if args.preserve_split and os.path.isfile(split_manifest_path):
+            with open(split_manifest_path, "r", encoding="utf-8") as fh:
+                prev_sm = json.load(fh)
+            present_set = set(int(c) for c in unique_chunks)
+            old_tr = [int(c) for c in prev_sm.get("train_chunks", []) if int(c) in present_set]
+            old_cal = [int(c) for c in prev_sm.get("cal_chunks", []) if int(c) in present_set]
+            old_te = [int(c) for c in prev_sm.get("test_chunks", []) if int(c) in present_set]
+            assigned = set(old_tr) | set(old_cal) | set(old_te)
+            new_chunks = np.array(sorted(present_set - assigned), dtype=np.int64)
+            if len(new_chunks) > 0:
+                perm_new = rng_split.permutation(new_chunks)
+                n_new_tr = max(1, int(round(0.6 * len(perm_new)))) if len(perm_new) >= 3 else len(perm_new)
+                n_new_cal = max(1, int(round(0.2 * len(perm_new)))) if len(perm_new) >= 3 else 0
+                if n_new_tr + n_new_cal >= len(perm_new) and len(perm_new) >= 3:
+                    n_new_tr = max(1, len(perm_new) - 2)
+                    n_new_cal = 1
+                new_tr = perm_new[:n_new_tr].tolist()
+                new_cal = perm_new[n_new_tr : n_new_tr + n_new_cal].tolist()
+                new_te = perm_new[n_new_tr + n_new_cal :].tolist()
+            else:
+                new_tr, new_cal, new_te = [], [], []
+            train_chunks = np.array(old_tr + new_tr, dtype=np.int64)
+            cal_chunks = np.array(old_cal + new_cal, dtype=np.int64)
+            test_chunks = np.array(old_te + new_te, dtype=np.int64)
+            print(
+                f"Preserved existing split ({len(old_tr)}/{len(old_cal)}/{len(old_te)} chunks) "
+                f"and appended +{len(new_tr)}/+{len(new_cal)}/+{len(new_te)} new chunks."
+            )
+        else:
+            perm_chunks = rng_split.permutation(unique_chunks)
+            n_tr_c = max(1, int(0.6 * len(perm_chunks)))
+            n_cal_c = max(1, int(0.2 * len(perm_chunks)))
+            train_chunks = perm_chunks[:n_tr_c]
+            cal_chunks = perm_chunks[n_tr_c : n_tr_c + n_cal_c]
+            test_chunks = perm_chunks[n_tr_c + n_cal_c :]
+            if len(test_chunks) == 0:
+                test_chunks = cal_chunks[-1:]
+                cal_chunks = cal_chunks[:-1]
         train_idx = torch.as_tensor(np.flatnonzero(np.isin(chunk_ids, train_chunks)), dtype=torch.long)
         val_idx = torch.as_tensor(np.flatnonzero(np.isin(chunk_ids, cal_chunks)), dtype=torch.long)
         test_idx = torch.as_tensor(np.flatnonzero(np.isin(chunk_ids, test_chunks)), dtype=torch.long)
@@ -245,7 +279,7 @@ def train_networks():
         model.load_state_dict(pretrained, strict=False)
         print("     Loaded successfully.")
 
-    optimizer = optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
+    optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(args.epochs, 1), eta_min=1e-5)
 

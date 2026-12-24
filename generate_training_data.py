@@ -80,6 +80,7 @@ def generate_training_data(
     impact_radius=750.0,
     append=False,
     sim_version=None,
+    vram_fraction=0.75,
     debug=False,
 ):
     """
@@ -96,6 +97,11 @@ def generate_training_data(
         os.environ['AIRCHERENKOV_DEBUG'] = '1'
     else:
         os.environ['AIRCHERENKOV_DEBUG'] = '0'
+    if torch.cuda.is_available() and vram_fraction is not None and 0.0 < float(vram_fraction) < 1.0:
+        try:
+            torch.cuda.set_per_process_memory_fraction(float(vram_fraction))
+        except Exception:
+            pass
     os.makedirs(output_dir, exist_ok=True)
 
     if hadron_e_min is None:
@@ -577,6 +583,7 @@ if __name__ == '__main__':
     parser.add_argument('--impact_radius', type=float, default=750.0, help='Max impact parameter radius in meters')
     parser.add_argument('--append', action='store_true', help='Append +num_gammas/+num_hadrons to existing dataset instead of resuming to total')
     parser.add_argument('--sim_version', type=str, default=None, help='Override simulation version tag in manifest and event metadata')
+    parser.add_argument('--vram_fraction', type=float, default=0.75, help='Max GPU VRAM fraction per process to prevent Windows WDDM paging/TDR')
     parser.add_argument('--debug', action='store_true', help='Enable verbose DEBUG output')
     args = parser.parse_args()
 
@@ -600,5 +607,6 @@ if __name__ == '__main__':
         impact_radius=args.impact_radius,
         append=args.append,
         sim_version=args.sim_version,
+        vram_fraction=args.vram_fraction,
         debug=args.debug,
     )

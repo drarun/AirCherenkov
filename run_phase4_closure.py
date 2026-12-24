@@ -491,6 +491,7 @@ def main():
     parser.add_argument("--obs-time", type=float, default=36000.0)
     parser.add_argument("--theta-cut", type=float, default=0.16)
     parser.add_argument("--n-trials", type=int, default=50)
+    parser.add_argument("--calibrator-tail-fix", action="store_true")
     args = parser.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -536,7 +537,16 @@ def main():
     cal_theta = np.sqrt(np.clip(sky["th2_deg2"][cal_idx], 0.0, None))
     cal_ps_mask = cal_g & (cal_res["pred_score"] >= tau_star) & (cal_theta <= args.theta_cut)
     fit_mask = cal_ps_mask if int(np.sum(cal_ps_mask)) >= 50 else cal_g
-    calibrator = EnergyCalibrator(method="pchip", debias_endpoints=True)
+    if args.calibrator_tail_fix:
+        calibrator = EnergyCalibrator(
+            method="pchip",
+            debias_endpoints=True,
+            s2_upper_pct=99.5,
+            tail_knot_min_events=15,
+            linear_tail=True,
+        )
+    else:
+        calibrator = EnergyCalibrator(method="pchip", debias_endpoints=True)
     calibrator.fit(cal_res["reco_e_raw_log"][fit_mask], cal_res["true_e_log"][fit_mask])
     theta2_cal_path = os.path.join(args.output_dir, "spatiotemporal_gnn_v3_theta2_calibrator.pt")
     torch.save(calibrator, theta2_cal_path)
@@ -748,6 +758,7 @@ def main():
             "cal_eps_gamma_at_0p50": eg_ref50,
             "cal_eps_hadron_at_0p50": eh_ref50,
             "cal_gammas_used_for_theta2_calibrator": int(np.sum(fit_mask)),
+            "calibrator_tail_fix": bool(args.calibrator_tail_fix),
         },
         "test_performance": {
             "roc_auc": auc_test,

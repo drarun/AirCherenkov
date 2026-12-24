@@ -869,6 +869,21 @@ class ShowerSimulation:
             n_phot = sum(len(d.get('x_ground', [])) for d in self.cherenkov_photons_by_event.values())
             print(f"      Cherenkov pool: {n_phot:,} photons ({time.time()-t1:.1f}s)")
 
+    @staticmethod
+    def _target_ppp_for_energy(e0_gev: float) -> float:
+        """Adaptive target photons-per-packet ladder keeping VRAM bounded at multi-TeV energies."""
+        if e0_gev <= 100.0:
+            return 5.0
+        if e0_gev <= 500.0:
+            return 10.0
+        if e0_gev <= 5000.0:
+            return 25.0
+        if e0_gev <= 15000.0:
+            return 50.0
+        if e0_gev <= 30000.0:
+            return 100.0
+        return 150.0
+
     def iter_cherenkov_events_gpu(self, *, event_chunk_size: int = 4):
         """Stream GPU-resident Cherenkov photon dicts in bounded event chunks to avoid VRAM OOM."""
         from sim.backend import compute_cherenkov_pool_gpu
@@ -891,17 +906,12 @@ class ShowerSimulation:
             masses = torch.full_like(Es, M_ELECTRON_GEV)
         self.c_segs_mass.clear()
 
-        ppp_list = []
-        for i in range(self.batch_size):
-            E0 = self.primary_energies[i] if i < len(self.primary_energies) else 1000.0
-            if E0 <= 100.0:
-                ppp_list.append(5.0)
-            elif E0 <= 500.0:
-                ppp_list.append(10.0)
-            elif E0 <= 5000.0:
-                ppp_list.append(25.0)
-            else:
-                ppp_list.append(50.0)
+        ppp_list = [
+            self._target_ppp_for_energy(
+                self.primary_energies[i] if i < len(self.primary_energies) else 1000.0
+            )
+            for i in range(self.batch_size)
+        ]
         ppp_by_event = torch.tensor(ppp_list, dtype=torch.float64, device=starts.device)
         seg_ppp = ppp_by_event[evts]
 
@@ -938,6 +948,16 @@ class ShowerSimulation:
                 return_tensors=True,
             )
             if len(pool.get('x_ground', [])) == 0:
+                del pool
+                continue
+
+            if n_sub == 1:
+                entry = {k: pool[k] for k in field_keys}
+                if 'z_ground' in pool:
+                    entry['z_ground'] = pool['z_ground']
+                del pool
+                yield cur_start, entry
+                del entry
                 continue
 
             ev_id = pool['event_id'].to(torch.int64)
@@ -983,17 +1003,12 @@ class ShowerSimulation:
             self.c_segs_mass.clear()
 
         if keep_on_device and self.device.type == 'cuda':
-            ppp_list = []
-            for i in range(self.batch_size):
-                E0 = self.primary_energies[i] if i < len(self.primary_energies) else 1000.0
-                if E0 <= 100.0:
-                    ppp_list.append(5.0)
-                elif E0 <= 500.0:
-                    ppp_list.append(10.0)
-                elif E0 <= 5000.0:
-                    ppp_list.append(25.0)
-                else:
-                    ppp_list.append(50.0)
+            ppp_list = [
+                self._target_ppp_for_energy(
+                    self.primary_energies[i] if i < len(self.primary_energies) else 1000.0
+                )
+                for i in range(self.batch_size)
+            ]
             ppp_by_event = torch.tensor(ppp_list, dtype=torch.float64, device=starts.device)
             seg_ppp = ppp_by_event[evts.to(torch.int64)]
 
@@ -1040,14 +1055,7 @@ class ShowerSimulation:
             e_masses = masses[mask]
 
             E0 = self.primary_energies[i] if i < len(self.primary_energies) else 1000.0
-            if E0 <= 100.0:
-                target_ppp = 5.0
-            elif E0 <= 500.0:
-                target_ppp = 10.0
-            elif E0 <= 5000.0:
-                target_ppp = 25.0
-            else:
-                target_ppp = 50.0
+            target_ppp = self._target_ppp_for_energy(E0)
 
             self.cherenkov_photons_by_event[i] = compute_cherenkov_pool_gpu(
                 e_starts[:, 0], e_starts[:, 1], e_starts[:, 2],

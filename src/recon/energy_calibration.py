@@ -22,6 +22,9 @@ class EnergyCalibrator:
         method: Literal["isotonic", "pchip"] = "pchip",
         min_samples_per_bin: int = 50,
         debias_endpoints: bool = True,
+        s2_upper_pct: float = 98.0,
+        tail_knot_min_events: int = 0,
+        linear_tail: bool = False,
     ):
         """Initialize the energy calibrator.
 
@@ -30,15 +33,24 @@ class EnergyCalibrator:
             min_samples_per_bin: Minimum target samples per quantile bin for PCHIP.
             debias_endpoints: Enable Stage-2 slope-bounded endpoint de-biasing for
                 PCHIP calibration to reduce spectrum-tail compression bias.
+            s2_upper_pct: Upper percentile for Stage-2 true-energy quantile edges.
+            tail_knot_min_events: If > 0, add a dedicated Stage-2 tail knot from
+                the top-N calibration events ranked by true energy.
+            linear_tail: If True, replace cubic Stage-1 extrapolation outside the
+                knot range with slope-bounded linear extrapolation.
         """
         self.method = method
         self.min_samples_per_bin = min_samples_per_bin
         self.debias_endpoints = debias_endpoints
+        self.s2_upper_pct = float(s2_upper_pct)
+        self.tail_knot_min_events = int(tail_knot_min_events)
+        self.linear_tail = bool(linear_tail)
         self.iso_model: IsotonicRegression | None = None
         self.pchip_model: PchipInterpolator | None = None
         self.stage2_model: PchipInterpolator | None = None
         self._pchip_knots = None
         self._stage2_knots = None
+        self._stage1_tail = None
         self.min_reco = -np.inf
         self.max_reco = np.inf
         self.is_fitted = False
@@ -53,12 +65,28 @@ class EnergyCalibrator:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self.__dict__.setdefault("s2_upper_pct", 98.0)
+        self.__dict__.setdefault("tail_knot_min_events", 0)
+        self.__dict__.setdefault("linear_tail", False)
         self.__dict__.setdefault("_pchip_knots", None)
         self.__dict__.setdefault("_stage2_knots", None)
+        self.__dict__.setdefault("_stage1_tail", None)
         if self._pchip_knots is not None and self.pchip_model is None:
             self.pchip_model = PchipInterpolator(*self._pchip_knots, extrapolate=True)
         if self._stage2_knots is not None and self.stage2_model is None:
             self.stage2_model = PchipInterpolator(*self._stage2_knots, extrapolate=False)
+
+    def _stage1(self, x: np.ndarray) -> np.ndarray:
+        out = self.pchip_model(x)
+        if not self.linear_tail or self._stage1_tail is None:
+            return out
+        p0, t0, slope_lo, p_hi, t_hi, slope_hi = self._stage1_tail
+        x_arr = np.asarray(x, dtype=np.float64)
+        return np.where(
+            x_arr < p0,
+            t0 + slope_lo * (x_arr - p0),
+            np.where(x_arr > p_hi, t_hi + slope_hi * (x_arr - p_hi), out),
+        )
 
     def fit(self, pred_log10_e: np.ndarray, true_log10_e: np.ndarray):
         """Fit calibration mapping from predicted to true log10 energy.
@@ -76,6 +104,7 @@ class EnergyCalibrator:
         self.stage2_model = None
         self._pchip_knots = None
         self._stage2_knots = None
+        self._stage1_tail = None
 
         if self.method == "isotonic":
             self.iso_model = IsotonicRegression(increasing=True, out_of_bounds="clip")
@@ -116,14 +145,22 @@ class EnergyCalibrator:
                 np.asarray(clean_t, dtype=np.float64),
             )
             self.pchip_model = PchipInterpolator(*self._pchip_knots, extrapolate=True)
+            if self.linear_tail and len(clean_p) >= 2:
+                p0, p1_k = float(clean_p[0]), float(clean_p[1])
+                t0, t1_k = float(clean_t[0]), float(clean_t[1])
+                pn_1, pn = float(clean_p[-2]), float(clean_p[-1])
+                tn_1, tn = float(clean_t[-2]), float(clean_t[-1])
+                slope_lo = float(np.clip((t1_k - t0) / max(p1_k - p0, 1e-12), 0.35, 2.8))
+                slope_hi = float(np.clip((tn - tn_1) / max(pn - pn_1, 1e-12), 0.35, 2.8))
+                self._stage1_tail = (p0, t0, slope_lo, pn, tn, slope_hi)
             if self.debias_endpoints and len(p) >= 100:
                 # Data-driven, prior-independent inverse forward-response correction:
                 # compute median(p1 | t) in true-energy quantile bins and invert
                 # monotonically with bounded local slope, avoiding any hardcoded
                 # energy knots or spectral-index bake-in.
-                p1 = self.pchip_model(p)
+                p1 = self._stage1(p)
                 n_q = max(6, min(20, len(t) // max(20, self.min_samples_per_bin)))
-                q_edges = np.unique(np.percentile(t, np.linspace(2, 98, n_q + 1)))
+                q_edges = np.unique(np.percentile(t, np.linspace(2, self.s2_upper_pct, n_q + 1)))
                 m_knots: list[float] = []
                 t_knots_s2: list[float] = []
                 for idx in range(len(q_edges) - 1):
@@ -132,6 +169,10 @@ class EnergyCalibrator:
                     if int(np.sum(mask_k)) >= 10:
                         m_knots.append(float(np.median(p1[mask_k])))
                         t_knots_s2.append(float(np.median(t[mask_k])))
+                if self.tail_knot_min_events > 0 and len(t) >= 4 * self.tail_knot_min_events:
+                    top_idx = np.argsort(t)[-self.tail_knot_min_events:]
+                    m_knots.append(float(np.median(p1[top_idx])))
+                    t_knots_s2.append(float(np.median(t[top_idx])))
                 if len(m_knots) >= 4:
                     order = np.argsort(m_knots)
                     m_sorted = np.asarray(m_knots, dtype=np.float64)[order]
@@ -183,7 +224,7 @@ class EnergyCalibrator:
         if self.method == "isotonic":
             return self.iso_model.predict(p_flat)
         else:
-            out = self.pchip_model(p_flat)
+            out = self._stage1(p_flat)
             if self.stage2_model is not None:
                 x_lo, x_hi, y_lo, y_hi = self._stage2_bounds
                 mid = self.stage2_model(np.clip(out, x_lo, x_hi))
