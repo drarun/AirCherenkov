@@ -34,14 +34,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    data_path = os.path.abspath(args.data) if args.data else None
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if not os.path.isdir("data") and os.path.isdir(os.path.join(repo_root, "data")):
+        os.chdir(repo_root)
+
     from PySide6.QtWidgets import QApplication
     from gui.main_window import AirCherenkovMainWindow
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("AirCherenkov Studio")
     window = AirCherenkovMainWindow(initial_preset=args.preset)
-    if args.data:
-        window.viewer_tab.load_path(args.data)
+    if data_path:
+        window.viewer_tab.load_path(data_path)
     window.show()
     return int(app.exec())
 
